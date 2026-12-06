@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""DSLR Staging Router: Cloudflare R2 (dslr-staging) -> Amazon Photos & YouTube.
+"""Route 2 — Android DSLR Staging Router (`pipelines/android_dslr/router/`).
 
-Standalone module under `dslr_sync/` that integrates seamlessly with
-`takeout-media-bridge` (both master and multi-channel yt_mirror branches).
+Completely separated from Route 1 (Google Photos Takeout):
+  - Dedicated config:  pipelines/android_dslr/router/dslr_config.json
+  - Dedicated bucket:  dslr-staging (prefix: android-dslr/inbox/)
+  - Dedicated ledger:  data/android_dslr_router.db
+  - Dedicated staging: ~/Pictures/Amazon Photos/Android_DSLR_Inbox/
+  - YouTube target:    Ch A (private) + yearly & DSLR playlists + Ch B mirror gate
 """
 
 import argparse
@@ -18,22 +22,23 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
-# Ensure repository root is importable when executed as `python dslr_sync/dslr_router.py`
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+ROUTER_DIR = Path(__file__).resolve().parent
+REPO_ROOT = ROUTER_DIR.parents[2]
+for p in (str(ROUTER_DIR), str(REPO_ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
 
-from config import load_config
+from dslr_config import DEFAULT_DSLR_CONFIG_PATH, load_dslr_config
 from r2_client import get_r2_client
+from shared.r2_integrity import compute_md5, compute_multipart_etag, verify_local_against_etag
 from youtube_uploader import (
     _build_youtube_client,
     _get_youtube_credentials,
     upload_video_to_youtube,
 )
 
-# Optional integration with yt_mirror / enhanced youtube_uploader when present
 try:
     from youtube_uploader import is_quota_or_limit_error
 except ImportError:
@@ -83,10 +88,7 @@ except ImportError:
             )
             for pl in resp.get("items", []):
                 playlists.append(
-                    {
-                        "playlist_id": pl["id"],
-                        "title": pl.get("snippet", {}).get("title", ""),
-                    }
+                    {"playlist_id": pl["id"], "title": pl.get("snippet", {}).get("title", "")}
                 )
             page_token = resp.get("nextPageToken")
             if not page_token:
@@ -114,14 +116,13 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("dslr_router")
+logger = logging.getLogger("android_dslr_router")
 
-DEFAULT_DB_PATH = Path("data/dslr_router.db")
+ROUTE_NAME = "android_dslr"
+DEFAULT_DB_PATH = Path("data/android_dslr_router.db")
 DEFAULT_MIRROR_DB_PATH = Path("data/yt_mirror.db")
-DEFAULT_CONFIG_PATH = Path("config.json")
-DEFAULT_STAGING_BUCKET = "dslr-staging"
-DEFAULT_PREFIX = "inbox/"
-DEFAULT_AMAZON_SYNC_DIR = Path("~/Pictures/Amazon Photos/DSLR_Inbox")
+DEFAULT_PREFIX = "android-dslr/inbox/"
+DEFAULT_AMAZON_SYNC_DIR = Path("~/Pictures/Amazon Photos/Android_DSLR_Inbox")
 
 IMAGE_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp",
@@ -134,14 +135,6 @@ VIDEO_EXTENSIONS = {
 }
 
 IGNORED_EXTENSIONS = {".thm", ".xml", ".xmp", ".lrf"}
-
-CANDIDATE_PART_SIZES = (
-    16 * 1024 * 1024,
-    8 * 1024 * 1024,
-    5 * 1024 * 1024,
-    32 * 1024 * 1024,
-)
-
 DATE_DIR_RE = re.compile(r"(\d{4}-\d{2}-\d{2})")
 
 
@@ -150,7 +143,6 @@ def utcnow_iso() -> str:
 
 
 def init_router_db(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
-    """Initialize and return the SQLite state ledger for DSLR routing."""
     db_path = Path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=30.0)
@@ -162,6 +154,7 @@ def init_router_db(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
             """
             CREATE TABLE IF NOT EXISTS dslr_items (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                route TEXT NOT NULL DEFAULT 'android_dslr',
                 r2_key TEXT UNIQUE NOT NULL,
                 sync_id TEXT NOT NULL,
                 media_type TEXT NOT NULL,
@@ -219,72 +212,8 @@ def extract_date_from_key(key: str, fallback_iso: Optional[str] = None) -> str:
 
 
 def compute_sync_id(r2_key: str, etag: str, size_bytes: int) -> str:
-    payload = f"dslr:{r2_key}:{etag.strip(chr(34))}:{size_bytes}".encode("utf-8")
-    return "dslr-" + hashlib.sha256(payload).hexdigest()[:16]
-
-
-def compute_md5(local_path: Path) -> str:
-    h = hashlib.md5()
-    with local_path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def compute_multipart_etag(local_path: Path, part_size: int) -> str:
-    part_md5s: List[bytes] = []
-    with local_path.open("rb") as f:
-        while True:
-            chunk = f.read(part_size)
-            if not chunk:
-                break
-            part_md5s.append(hashlib.md5(chunk).digest())
-    combined = b"".join(part_md5s)
-    return f"{hashlib.md5(combined).hexdigest()}-{len(part_md5s)}"
-
-
-def verify_local_against_etag(
-    local_path: Path,
-    expected_size: int,
-    remote_etag: Optional[str],
-    explicit_part_size: Optional[int] = None,
-) -> Tuple[bool, str]:
-    if not local_path.is_file():
-        return False, "local file missing"
-    actual_size = local_path.stat().st_size
-    if actual_size != expected_size:
-        return False, f"size mismatch (local={actual_size}, remote={expected_size})"
-    if not remote_etag:
-        return True, "ok (size only)"
-
-    clean_etag = remote_etag.strip('"')
-    if "-" not in clean_etag:
-        local_md5 = compute_md5(local_path)
-        if local_md5 == clean_etag:
-            return True, "ok (md5)"
-        return False, f"md5 mismatch (local={local_md5}, remote={clean_etag})"
-
-    try:
-        expected_parts = int(clean_etag.split("-")[1])
-    except (IndexError, ValueError):
-        return False, f"invalid multipart etag: {clean_etag}"
-
-    sizes_to_try: List[int] = []
-    if explicit_part_size and explicit_part_size > 0:
-        sizes_to_try.append(explicit_part_size)
-    for sz in CANDIDATE_PART_SIZES:
-        if sz not in sizes_to_try:
-            sizes_to_try.append(sz)
-
-    for part_size in sizes_to_try:
-        calc_parts = max(1, (actual_size + part_size - 1) // part_size)
-        if calc_parts != expected_parts:
-            continue
-        candidate_etag = compute_multipart_etag(local_path, part_size)
-        if candidate_etag == clean_etag:
-            return True, f"ok (multipart {part_size // (1024 * 1024)}MB)"
-
-    return False, f"multipart etag mismatch (remote={clean_etag})"
+    payload = f"android-dslr:{r2_key}:{etag.strip(chr(34))}:{size_bytes}".encode("utf-8")
+    return "adslr-" + hashlib.sha256(payload).hexdigest()[:16]
 
 
 def send_macos_notification(title: str, message: str) -> None:
@@ -350,16 +279,16 @@ def discover_new_r2_items(conn: sqlite3.Connection, bucket, prefix: str = DEFAUL
             conn.execute(
                 """
                 INSERT OR IGNORE INTO dslr_items (
-                    r2_key, sync_id, media_type, filename, size_bytes, etag,
+                    route, r2_key, sync_id, media_type, filename, size_bytes, etag,
                     captured_at, status, dest_target, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                 """,
-                (key, sync_id, media_type, filename, size_bytes, etag, captured_at, dest_target, now),
+                (ROUTE_NAME, key, sync_id, media_type, filename, size_bytes, etag, captured_at, dest_target, now),
             )
         added += 1
 
     if added:
-        logger.info("Discovered %d new media object(s) in R2 under '%s'", added, prefix)
+        logger.info("[android_dslr] Discovered %d new object(s) under '%s'", added, prefix)
     return added
 
 
@@ -394,7 +323,7 @@ def stage_images_to_amazon(
         stats["processed"] += 1
 
         if dry_run:
-            logger.info("[DRY-RUN] Would stage image %s -> %s/%s", r2_key, dest_dir, row["filename"])
+            logger.info("[DRY-RUN][android_dslr] Stage image %s -> %s/%s", r2_key, dest_dir, row["filename"])
             continue
 
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -419,13 +348,7 @@ def stage_images_to_amazon(
             os.replace(tmp_path, dest_path)
             with conn:
                 conn.execute(
-                    """
-                    UPDATE dslr_items
-                    SET status = 'staged_amazon',
-                        dest_external_id = ?,
-                        error_msg = NULL
-                    WHERE id = ?
-                    """,
+                    "UPDATE dslr_items SET status = 'staged_amazon', dest_external_id = ?, error_msg = NULL WHERE id = ?",
                     (str(dest_path), row["id"]),
                 )
             stats["succeeded"] += 1
@@ -435,23 +358,17 @@ def stage_images_to_amazon(
                 tmp_path.unlink()
             with conn:
                 conn.execute(
-                    """
-                    UPDATE dslr_items
-                    SET status = 'failed',
-                        retry_count = retry_count + 1,
-                        error_msg = ?
-                    WHERE id = ?
-                    """,
+                    "UPDATE dslr_items SET status = 'failed', retry_count = retry_count + 1, error_msg = ? WHERE id = ?",
                     (str(exc), row["id"]),
                 )
             stats["failed"] += 1
-            logger.error("Failed staging image %s: %s", r2_key, exc)
+            logger.error("[android_dslr] Failed staging image %s: %s", r2_key, exc)
 
     if stats["succeeded"] > 0 and not dry_run:
         mb = stats["bytes"] / (1024 * 1024)
         send_macos_notification(
-            "DSLR 写真ステージング完了",
-            f"写真 {stats['succeeded']}枚 ({mb:.1f} MB) を Amazon Photos 監視フォルダに配置しました。",
+            "Android DSLR 写真ステージング完了",
+            f"写真 {stats['succeeded']}枚 ({mb:.1f} MB) を Android_DSLR_Inbox に配置しました。",
         )
 
     return stats
@@ -480,7 +397,7 @@ def confirm_amazon_cleanup(
 
     if dry_run:
         logger.info(
-            "[DRY-RUN] Would delete %d staged image(s) (%.2f MB) from R2 & local folder.",
+            "[DRY-RUN][android_dslr] Would delete %d staged image(s) (%.2f MB) from R2 & local inbox.",
             len(rows),
             total_bytes / (1024 * 1024),
         )
@@ -504,10 +421,7 @@ def confirm_amazon_cleanup(
                 conn.execute(
                     """
                     UPDATE dslr_items
-                    SET status = 'r2_deleted',
-                        verified_at = ?,
-                        deleted_from_r2_at = ?,
-                        error_msg = NULL
+                    SET status = 'r2_deleted', verified_at = ?, deleted_from_r2_at = ?, error_msg = NULL
                     WHERE id = ?
                     """,
                     (now, now, row["id"]),
@@ -515,7 +429,7 @@ def confirm_amazon_cleanup(
             stats["deleted"] += 1
         except Exception as exc:
             stats["failed"] += 1
-            logger.error("Failed cleaning up %s: %s", r2_key, exc)
+            logger.error("[android_dslr] Failed cleaning up %s: %s", r2_key, exc)
 
     for d in touched_dirs:
         try:
@@ -534,7 +448,7 @@ def _ensure_playlists(youtube, playlist_cache: Dict[str, str], titles: Sequence[
             pl_id = create_playlist(
                 youtube,
                 title=title,
-                description=f"Auto-created by dslr_router for {title}",
+                description=f"Auto-created by android_dslr route for {title}",
                 privacy_status="private",
             )
             playlist_cache[title] = pl_id
@@ -549,14 +463,14 @@ def _call_get_credentials(youtube_cfg: dict, interactive: bool):
     return _get_youtube_credentials(youtube_cfg)
 
 
-def _call_upload_video(creds, tmp_file: Path, title: str, description: str, tags: List[str]) -> str:
+def _call_upload_video(creds, tmp_file: Path, title: str, description: str, privacy: str, tags: List[str]) -> str:
     sig = inspect.signature(upload_video_to_youtube)
     kwargs: Dict[str, Any] = {
         "credentials": creds,
         "file_path": tmp_file,
         "title": title,
         "description": description,
-        "privacy_status": "private",
+        "privacy_status": privacy,
     }
     if "tags" in sig.parameters:
         kwargs["tags"] = tags
@@ -570,7 +484,6 @@ def upload_videos_to_youtube_ch_a(
     limit: Optional[int] = None,
     dry_run: bool = False,
     interactive: bool = False,
-    playlist_extra: str = "DSLR",
 ) -> Dict[str, Any]:
     query = (
         "SELECT * FROM dslr_items "
@@ -586,12 +499,13 @@ def upload_videos_to_youtube_ch_a(
         return stats
 
     if dry_run:
-        for row in rows:
-            stats["processed"] += 1
+        stats["processed"] = len(rows)
         return stats
 
     creds = _call_get_credentials(youtube_cfg, interactive=interactive)
     youtube = _build_youtube_client(creds)
+    privacy = youtube_cfg.get("privacy_status", "private")
+    playlist_extra = youtube_cfg.get("extra_playlist", "DSLR")
 
     existing_playlists = fetch_all_playlists_and_items(youtube)
     playlist_cache: Dict[str, str] = {
@@ -615,7 +529,7 @@ def upload_videos_to_youtube_ch_a(
             captured_meta = meta.get("captured-at", row["captured_at"] or date_str)
 
             with tempfile.NamedTemporaryFile(
-                prefix="dslr_yt_",
+                prefix="android_dslr_yt_",
                 suffix=Path(row["filename"]).suffix,
                 delete=False,
             ) as tf:
@@ -632,13 +546,15 @@ def upload_videos_to_youtube_ch_a(
                 raise ValueError(f"Integrity verification failed: {reason}")
 
             base_desc = (
-                f"DSLR video backup\n"
+                f"[source: android-dslr]\n"
                 f"Captured: {captured_meta}\n"
                 f"Source: {orig_path}\n"
                 f"Size: {row['size_bytes']} bytes"
             )
             description = append_sync_id(base_desc, row["sync_id"])
-            video_id = _call_upload_video(creds, tmp_file, title, description, tags=["DSLR", year])
+            video_id = _call_upload_video(
+                creds, tmp_file, title, description, privacy=privacy, tags=["android-dslr", "DSLR", year]
+            )
 
             target_playlists = [f"{year} 年の動画"]
             if playlist_extra:
@@ -651,11 +567,8 @@ def upload_videos_to_youtube_ch_a(
                 conn.execute(
                     """
                     UPDATE dslr_items
-                    SET status = 'yt_ch_a_done',
-                        dest_external_id = ?,
-                        playlist_ids = ?,
-                        verified_at = ?,
-                        error_msg = NULL
+                    SET status = 'yt_ch_a_done', dest_external_id = ?, playlist_ids = ?,
+                        verified_at = ?, error_msg = NULL
                     WHERE id = ?
                     """,
                     (video_id, json.dumps(pl_ids), utcnow_iso(), row["id"]),
@@ -676,7 +589,7 @@ def upload_videos_to_youtube_ch_a(
                     (str(exc), row["id"]),
                 )
             stats["failed"] += 1
-            logger.error("Failed uploading video %s: %s", r2_key, exc)
+            logger.error("[android_dslr] Failed uploading video %s: %s", r2_key, exc)
         finally:
             if tmp_file and tmp_file.exists():
                 try:
@@ -733,10 +646,7 @@ def cleanup_synced_videos_from_r2(
                 conn.execute(
                     """
                     UPDATE dslr_items
-                    SET status = 'r2_deleted',
-                        ch_b_synced = ?,
-                        deleted_from_r2_at = ?,
-                        error_msg = NULL
+                    SET status = 'r2_deleted', ch_b_synced = ?, deleted_from_r2_at = ?, error_msg = NULL
                     WHERE id = ?
                     """,
                     (1 if synced_b else 0, now, row["id"]),
@@ -744,7 +654,7 @@ def cleanup_synced_videos_from_r2(
             stats["deleted"] += 1
         except Exception as exc:
             stats["failed"] += 1
-            logger.error("Failed deleting video %s from R2: %s", row["r2_key"], exc)
+            logger.error("[android_dslr] Failed deleting video %s from R2: %s", row["r2_key"], exc)
 
     return stats
 
@@ -758,7 +668,7 @@ def print_status(conn: sqlite3.Connection) -> None:
         ORDER BY media_type, status
         """
     ).fetchall()
-    print("=== DSLR Staging Router Status ===")
+    print("=== [Route 2: Android DSLR] Staging Router Status ===")
     if not rows:
         print("  (no records yet)")
         return
@@ -767,28 +677,13 @@ def print_status(conn: sqlite3.Connection) -> None:
         print(f"  [{r['media_type']:5s}] {r['status']:15s}: {r['cnt']:4d} files ({mb:8.2f} MB)")
 
 
-def build_staging_r2_config(cfg: dict, bucket_override: Optional[str]) -> dict:
-    r2_cfg = dict(cfg["r2"])
-    staging_bucket = (
-        bucket_override
-        or os.getenv("R2_DSLR_BUCKET")
-        or r2_cfg.get("dslr_staging_bucket")
-        or DEFAULT_STAGING_BUCKET
-    )
-    r2_cfg["bucket"] = staging_bucket
-    return r2_cfg
-
-
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Route DSLR media from Cloudflare R2 staging to Amazon Photos & YouTube."
+        description="[Route 2: Android DSLR] Route SD2R2 media from R2 staging to Amazon Photos & YouTube."
     )
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
-    parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
-    parser.add_argument("--mirror-db", type=Path, default=DEFAULT_MIRROR_DB_PATH)
-    parser.add_argument("--bucket", type=str, default=None)
-    parser.add_argument("--prefix", type=str, default=DEFAULT_PREFIX)
-    parser.add_argument("--amazon-sync-dir", type=Path, default=DEFAULT_AMAZON_SYNC_DIR)
+    parser.add_argument("--dslr-config", type=Path, default=DEFAULT_DSLR_CONFIG_PATH)
+    parser.add_argument("--fallback-root-config", type=Path, default=None)
+    parser.add_argument("--db", type=Path, default=None)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--run", action="store_true")
     parser.add_argument("--target", choices=["all", "image", "video"], default="all")
@@ -800,25 +695,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--interactive", action="store_true")
 
     args = parser.parse_args(argv)
-    conn = init_router_db(args.db)
 
-    try:
-        if args.status and not args.run and not args.confirm_amazon_cleanup:
+    if args.status and not args.run and not args.confirm_amazon_cleanup:
+        conn = init_router_db(args.db or DEFAULT_DB_PATH)
+        try:
             print_status(conn)
             return 0
+        finally:
+            conn.close()
 
-        cfg = load_config(args.config)
-        r2_cfg = build_staging_r2_config(cfg, args.bucket)
-        bucket = get_r2_client(r2_cfg)
+    cfg = load_dslr_config(args.dslr_config, fallback_root_config=args.fallback_root_config)
+    db_path = args.db or Path(cfg["ledger"]["db_path"])
+    mirror_db_path = Path(cfg["youtube"]["mirror_db_path"])
+    sync_dir = Path(cfg["amazon_photos"]["sync_dir"])
+    prefix = cfg["r2_staging"]["prefix"]
+    bucket = get_r2_client(cfg["r2_staging"])
 
+    conn = init_router_db(db_path)
+    try:
         if args.confirm_amazon_cleanup:
             confirm_amazon_cleanup(conn, bucket, date_filter=args.date, dry_run=args.dry_run)
             return 0
 
         if args.run:
-            discover_new_r2_items(conn, bucket, prefix=args.prefix)
+            discover_new_r2_items(conn, bucket, prefix=prefix)
             if args.target in ("all", "image"):
-                stage_images_to_amazon(conn, bucket, sync_dir=args.amazon_sync_dir, limit=args.limit, dry_run=args.dry_run)
+                stage_images_to_amazon(conn, bucket, sync_dir=sync_dir, limit=args.limit, dry_run=args.dry_run)
             if args.target in ("all", "video"):
                 upload_videos_to_youtube_ch_a(
                     conn,
@@ -831,7 +733,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cleanup_synced_videos_from_r2(
                     conn,
                     bucket,
-                    mirror_db_path=args.mirror_db,
+                    mirror_db_path=mirror_db_path,
                     allow_single_channel_delete=args.allow_single_channel_delete,
                     dry_run=args.dry_run,
                 )

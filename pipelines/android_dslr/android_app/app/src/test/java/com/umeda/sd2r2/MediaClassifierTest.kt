@@ -29,7 +29,7 @@ class MediaClassifierTest {
         val epoch = 1796515200000L
         val keyImg = MediaClassifier.buildR2Key("DSC01234.ARW", MediaType.IMAGE, epoch, TimeZone.getTimeZone("UTC"))
         val keyVid = MediaClassifier.buildR2Key("C0012.MP4", MediaType.VIDEO, epoch, TimeZone.getTimeZone("UTC"))
-        assertEquals("inbox/2026-12-06/image/DSC01234.ARW", keyImg)
-        assertEquals("inbox/2026-12-06/video/C0012.MP4", keyVid)
+        assertEquals("android-dslr/inbox/2026-12-06/image/DSC01234.ARW", keyImg)
+        assertEquals("android-dslr/inbox/2026-12-06/video/C0012.MP4", keyVid)
     }
 }

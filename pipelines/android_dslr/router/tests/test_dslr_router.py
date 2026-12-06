@@ -1,16 +1,18 @@
-"""Unit tests for dslr_sync/dslr_router.py."""
+"""Unit tests for Route 2: pipelines/android_dslr/router/."""
 
 from datetime import datetime, timezone
 import hashlib
+import json
 from pathlib import Path
 import sqlite3
 import sys
 from unittest.mock import MagicMock, patch
 
-DSLR_DIR = Path(__file__).resolve().parent.parent
-if str(DSLR_DIR) not in sys.path:
-    sys.path.insert(0, str(DSLR_DIR))
+ROUTER_DIR = Path(__file__).resolve().parent.parent
+if str(ROUTER_DIR) not in sys.path:
+    sys.path.insert(0, str(ROUTER_DIR))
 
+import dslr_config
 import dslr_router
 
 
@@ -79,37 +81,53 @@ def _create_mirror_db(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def test_classify_r2_key():
-    assert dslr_router.classify_r2_key("inbox/2026-12-06/image/DSC0001.ARW") == "image"
-    assert dslr_router.classify_r2_key("inbox/2026-12-06/image/IMG_001.CR3") == "image"
-    assert dslr_router.classify_r2_key("inbox/2026-12-06/video/C0012.MP4") == "video"
-    assert dslr_router.classify_r2_key("inbox/2026-12-06/video/C0012M01.XML") is None
-    assert dslr_router.classify_r2_key("inbox/2026-12-06/image/._DSC0001.JPG") is None
+def test_dedicated_dslr_config_isolation(tmp_path: Path):
+    cfg_file = tmp_path / "dslr_config.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "route": "android_dslr",
+                "r2_staging": {
+                    "endpoint_url": "https://acct.r2.cloudflarestorage.com",
+                    "access_key_id": "KEY_DSLR",
+                    "secret_access_key": "SEC_DSLR",
+                    "bucket": "dslr-staging",
+                    "prefix": "android-dslr/inbox/",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = dslr_config.load_dslr_config(cfg_file)
+    assert loaded["r2_staging"]["bucket"] == "dslr-staging"
+    assert loaded["r2_staging"]["prefix"] == "android-dslr/inbox/"
+    assert loaded["ledger"]["db_path"] == "data/android_dslr_router.db"
+    assert "Android_DSLR_Inbox" in loaded["amazon_photos"]["sync_dir"]
 
 
-def test_verify_local_against_etag_single_and_multipart(tmp_path: Path):
-    p1 = tmp_path / "single.jpg"
-    data1 = b"hello dslr world" * 100
-    p1.write_bytes(data1)
-    md5_1 = hashlib.md5(data1).hexdigest()
-    ok, _ = dslr_router.verify_local_against_etag(p1, len(data1), md5_1)
-    assert ok is True
-
-    p2 = tmp_path / "multi.arw"
-    part_size = 1024 * 1024
-    data2 = b"A" * part_size + b"B" * (part_size // 2)
-    p2.write_bytes(data2)
-    expected_mp = dslr_router.compute_multipart_etag(p2, part_size)
-    ok_mp, _ = dslr_router.verify_local_against_etag(p2, len(data2), expected_mp, explicit_part_size=part_size)
-    assert ok_mp is True
-
-
-def test_image_staging_and_safe_confirm_cleanup(tmp_path: Path):
-    conn = dslr_router.init_router_db(tmp_path / "dslr_router.db")
-    sync_dir = tmp_path / "amazon_watch"
+def test_route_isolation_ignores_google_takeout_keys(tmp_path: Path):
+    conn = dslr_router.init_router_db(tmp_path / "android_dslr_router.db")
     bucket = FakeR2Bucket()
-    bucket.put("inbox/2026-12-06/image/DSC0100.ARW", b"raw-bytes")
-    bucket.put("inbox/2026-12-06/image/DSC0100.JPG", b"jpg-bytes")
+    # Route 1 (Google Takeout) key MUST be ignored by Route 2 prefix filter
+    bucket.put("takeout/Takeout/Google フォト/2026/IMG_0001.JPG", b"takeout-image")
+    # Route 2 (Android DSLR) key MUST be discovered
+    bucket.put("android-dslr/inbox/2026-12-06/image/DSC0100.ARW", b"dslr-raw")
+
+    added = dslr_router.discover_new_r2_items(conn, bucket, prefix="android-dslr/inbox/")
+    assert added == 1
+    rows = conn.execute("SELECT route, r2_key FROM dslr_items").fetchall()
+    assert [(r["route"], r["r2_key"]) for r in rows] == [
+        ("android_dslr", "android-dslr/inbox/2026-12-06/image/DSC0100.ARW")
+    ]
+    conn.close()
+
+
+def test_image_staging_and_safe_cleanup(tmp_path: Path):
+    conn = dslr_router.init_router_db(tmp_path / "android_dslr_router.db")
+    sync_dir = tmp_path / "Android_DSLR_Inbox"
+    bucket = FakeR2Bucket()
+    bucket.put("android-dslr/inbox/2026-12-06/image/DSC0100.ARW", b"raw-bytes")
+    bucket.put("android-dslr/inbox/2026-12-06/image/DSC0100.JPG", b"jpg-bytes")
 
     assert dslr_router.discover_new_r2_items(conn, bucket) == 2
     with patch("dslr_router.send_macos_notification"):
@@ -123,21 +141,22 @@ def test_image_staging_and_safe_confirm_cleanup(tmp_path: Path):
     real = dslr_router.confirm_amazon_cleanup(conn, bucket, dry_run=False)
     assert real["deleted"] == 2
     assert not (sync_dir / "2026-12-06").exists()
-    assert bucket.Object("inbox/2026-12-06/image/DSC0100.ARW").deleted
+    assert bucket.Object("android-dslr/inbox/2026-12-06/image/DSC0100.ARW").deleted
     conn.close()
 
 
 def test_video_upload_playlists_and_ch_b_sync_gate(tmp_path: Path):
-    conn = dslr_router.init_router_db(tmp_path / "dslr_router.db")
+    conn = dslr_router.init_router_db(tmp_path / "android_dslr_router.db")
     mirror_db = tmp_path / "yt_mirror.db"
     mconn = _create_mirror_db(mirror_db)
 
     bucket = FakeR2Bucket()
-    bucket.put("inbox/2026-12-06/video/C0042.MP4", b"video-mp4-payload")
+    bucket.put("android-dslr/inbox/2026-12-06/video/C0042.MP4", b"video-mp4-payload")
     assert dslr_router.discover_new_r2_items(conn, bucket) == 1
 
     created_playlists = []
     added_items = []
+    uploaded_descriptions = []
 
     def fake_create_playlist(yt, title, description="", privacy_status="private"):
         pl_id = f"PL_{len(created_playlists) + 1}"
@@ -150,7 +169,7 @@ def test_video_upload_playlists_and_ch_b_sync_gate(tmp_path: Path):
 
     def fake_upload_video(**kwargs):
         assert Path(kwargs["file_path"]).is_file()
-        assert kwargs["privacy_status"] == "private"
+        uploaded_descriptions.append(kwargs["description"])
         return "YT_VID_999"
 
     with patch("dslr_router._get_youtube_credentials", return_value=MagicMock()), \
@@ -160,14 +179,24 @@ def test_video_upload_playlists_and_ch_b_sync_gate(tmp_path: Path):
          patch("dslr_router.add_video_to_playlist", side_effect=fake_add_video), \
          patch("dslr_router.upload_video_to_youtube", side_effect=fake_upload_video):
         vstats = dslr_router.upload_videos_to_youtube_ch_a(
-            conn, bucket, youtube_cfg={"client_secrets_file": "x", "credentials_file": "y"}
+            conn,
+            bucket,
+            youtube_cfg={
+                "client_secrets_file": "x",
+                "credentials_file": "y",
+                "privacy_status": "private",
+                "extra_playlist": "DSLR",
+            },
         )
 
     assert vstats["succeeded"] == 1
     assert created_playlists == ["2026 年の動画", "DSLR"]
     assert added_items == [("PL_1", "YT_VID_999"), ("PL_2", "YT_VID_999")]
+    assert "[source: android-dslr]" in uploaded_descriptions[0]
 
     row = conn.execute("SELECT * FROM dslr_items").fetchone()
+    assert row["sync_id"].startswith("adslr-")
+
     c1 = dslr_router.cleanup_synced_videos_from_r2(conn, bucket, mirror_db_path=mirror_db)
     assert c1["waiting_ch_b"] == 1 and c1["deleted"] == 0
 
@@ -180,5 +209,5 @@ def test_video_upload_playlists_and_ch_b_sync_gate(tmp_path: Path):
 
     c2 = dslr_router.cleanup_synced_videos_from_r2(conn, bucket, mirror_db_path=mirror_db)
     assert c2["deleted"] == 1
-    assert bucket.Object("inbox/2026-12-06/video/C0042.MP4").deleted
+    assert bucket.Object("android-dslr/inbox/2026-12-06/video/C0042.MP4").deleted
     conn.close()

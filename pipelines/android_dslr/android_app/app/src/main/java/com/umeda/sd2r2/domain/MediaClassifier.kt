@@ -48,7 +48,7 @@ object MediaClassifier {
     ): String {
         val dateFolder = formatDateFolder(lastModifiedMillis, timeZone)
         val safeName = filename.replace("/", "_")
-        return "inbox/$dateFolder/${mediaType.pathSegment}/$safeName"
+        return "android-dslr/inbox/$dateFolder/${mediaType.pathSegment}/$safeName"
     }
 
     fun formatDateFolder(epochMillis: Long, timeZone: TimeZone = TimeZone.getDefault()): String {

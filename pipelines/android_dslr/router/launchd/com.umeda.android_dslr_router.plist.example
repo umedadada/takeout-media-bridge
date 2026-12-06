@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.umeda.dslr_router</string>
+    <string>com.umeda.android_dslr_router</string>
     <key>WorkingDirectory</key>
     <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye</string>
     <key>ProgramArguments</key>
     <array>
         <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/.venv/bin/python</string>
-        <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/dslr_sync/dslr_router.py</string>
+        <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/pipelines/android_dslr/router/dslr_router.py</string>
         <string>--run</string>
         <string>--limit</string>
         <string>50</string>
@@ -19,8 +19,8 @@
     <key>RunAtLoad</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/dslr_router.log</string>
+    <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/android_dslr_router.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/dslr_router.err.log</string>
+    <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/android_dslr_router.err.log</string>
 </dict>
 </plist>

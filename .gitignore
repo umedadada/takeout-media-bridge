@@ -31,3 +31,6 @@ __pycache__/
 .venv/
 venv/
 .DS_Store
+
+# Route 2 (Android DSLR) secret config
+pipelines/android_dslr/router/dslr_config.json
