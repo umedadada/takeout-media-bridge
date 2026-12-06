@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.umeda.dslr_router</string>
+    <key>WorkingDirectory</key>
+    <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/.venv/bin/python</string>
+        <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/dslr_sync/dslr_router.py</string>
+        <string>--run</string>
+        <string>--limit</string>
+        <string>50</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>900</integer>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/dslr_router.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye/dslr_router.err.log</string>
+</dict>
+</plist>
