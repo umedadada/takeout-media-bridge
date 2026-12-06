@@ -17,5 +17,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy the source code
 COPY . .
 
+# Expose web viewer port
+EXPOSE 8080
+
 # Set entrypoint (default runs the CLI)
 ENTRYPOINT ["python", "bridge.py"]

@@ -6,6 +6,7 @@ Automate the migration of Google Photos (via Google Takeout export archive) to C
 
 ## 🌟 Features
 
+- 📸 **Google Photos-style Web Viewer**: Browse your R2 photo and video archive with a modern, high-performance Google Photos-inspired Web UI (Timeline grid, EXIF inspector, albums, interactive shooting location map, favorites, and timeline quick navigation).
 - 📥 **Takeout Download**: Download large Google Takeout archives directly via URL with automatic retry on transient errors (e.g. 503).
 - 📦 **Archive Extraction**: Extract ZIP archives and enumerate media contents.
 - ☁️ **Cloudflare R2 Upload**: Upload all files to Cloudflare R2 (S3-compatible) concurrently with multipart threshold for large files.
@@ -94,6 +95,33 @@ All settings can be provided or overridden using environment variables:
 ---
 
 ## 💻 Usage
+
+### 📸 Launch Google Photos-style Web Viewer
+
+Start the interactive Web Viewer to browse photos and videos in your Cloudflare R2 archive:
+
+```bash
+# Direct runner
+python run_viewer.py --port 8080
+
+# Or via bridge.py
+python bridge.py --viewer --port 8080
+
+# With demo sample photo generation (if R2 is not configured yet)
+python run_viewer.py --demo
+```
+
+Open your browser at `http://localhost:8080` to access:
+- **Timeline**: Google Photos-style responsive grid grouped by shooting date.
+- **Year/Month Navigation**: Quick scroller on the right edge to jump across years and months.
+- **Lightbox Viewer**: Fullscreen media viewer with video playback, zoom, download, and favorites.
+- **EXIF Inspector**: Sidebar showing shooting date/time, camera model, lens, exposure, dimensions, and Takeout metadata.
+- **Interactive Map**: OpenStreetMap Leaflet integration plotting photos by GPS coordinates.
+- **Albums**: Automatic grouping by Google Takeout folders (e.g. *Photos from 2024*, vacation albums).
+- **R2 Sync**: Synchronize and index new files from Cloudflare R2 on demand with background scanning and live progress.
+- **Light/Dark Mode & Zoom**: Customizable grid sizing (small, medium, large) and dark/light theme toggle.
+
+---
 
 ### Basic Execution
 

@@ -1,54 +1,145 @@
 """YouTube uploader module for Takeout media bridge.
 
-Provides `upload_to_youtube` which uploads video files to YouTube using the
-Data API v3, with OAuth2 token handling and retry on transient errors.
+Provides `upload_to_youtube` and `upload_video_to_youtube` which upload video files
+to YouTube using Data API v3, with OAuth2 token handling, multi-channel credential
+support, large-file resumable chunking, and retry on transient errors.
 """
 
 from datetime import datetime, timezone
 import logging
 from pathlib import Path
-from typing import List, Union
+import time
+from typing import Dict, List, Optional, Union
 
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
+from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaFileUpload
 from google.oauth2.credentials import Credentials
 
 from utils import retry
 
-YOUTUBE_UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
-CHUNK_SIZE = 256 * 1024  # 256 KB resumable-upload chunks
+YOUTUBE_UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.force-ssl"
+CHUNK_SIZE = 16 * 1024 * 1024  # 16 MB default resumable-upload chunks
+LARGE_FILE_THRESHOLD = 500 * 1024 * 1024  # 500 MB
+LARGE_FILE_CHUNK_SIZE = 32 * 1024 * 1024  # 32 MB chunks for large videos
+RETRIABLE_HTTP_STATUS_CODES = {500, 502, 503, 504}
 
 
 def _build_youtube_client(credentials: Credentials):
     """Build and return an authenticated YouTube API client."""
-    return build("youtube", "v3", credentials=credentials)
+    return build("youtube", "v3", credentials=credentials, cache_discovery=False)
 
 
-def _get_youtube_credentials(youtube_cfg: dict) -> Credentials:
-    """Load or obtain OAuth2 credentials from *youtube_cfg*."""
-    scopes = [YOUTUBE_UPLOAD_SCOPE]
+def _get_youtube_credentials(
+    youtube_cfg: dict,
+    interactive: bool = True,
+    force_reauth: bool = False,
+) -> Credentials:
+    """Load, refresh, or obtain OAuth2 credentials from *youtube_cfg*.
+
+    Parameters
+    ----------
+    youtube_cfg:
+        Dict containing ``client_secrets_file`` and ``credentials_file``.
+    interactive:
+        If False, raises RuntimeError instead of launching a local OAuth browser
+        (prevents headless cron jobs from hanging indefinitely).
+    force_reauth:
+        If True, ignores any existing token and runs a fresh OAuth flow so the
+        user can explicitly select a brand account / channel.
+    """
     creds = None
     cred_path = Path(youtube_cfg.get("credentials_file", "youtube_credentials.json"))
-    if cred_path.is_file():
-        creds = Credentials.from_authorized_user_file(str(cred_path), scopes)
+    if not force_reauth and cred_path.is_file():
+        try:
+            creds = Credentials.from_authorized_user_file(str(cred_path))
+        except Exception as exc:
+            logging.warning("Failed to load credentials from %s: %s", cred_path, exc)
+            creds = None
+
     if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
+        if creds and creds.expired and creds.refresh_token and not force_reauth:
             try:
                 creds.refresh(Request())
+                cred_path.parent.mkdir(parents=True, exist_ok=True)
+                cred_path.write_text(creds.to_json())
+                logging.info("Refreshed and saved YouTube credentials to %s", cred_path)
             except Exception as e:
-                logging.warning("Failed to refresh YouTube token: %s", e)
+                logging.warning("Failed to refresh YouTube token (%s): %s", cred_path, e)
                 creds = None
+
         if not creds:
+            if not interactive:
+                raise RuntimeError(
+                    f"Valid YouTube credentials not available at {cred_path} "
+                    "and interactive OAuth is disabled."
+                )
+            scopes = [YOUTUBE_UPLOAD_SCOPE]
             flow = InstalledAppFlow.from_client_secrets_file(
                 youtube_cfg["client_secrets_file"], scopes
             )
-            creds = flow.run_local_server(port=0)
+            creds = flow.run_local_server(port=0, prompt="select_account consent")
             cred_path.parent.mkdir(parents=True, exist_ok=True)
             cred_path.write_text(creds.to_json())
             logging.info("Saved new YouTube credentials to %s", cred_path)
+
     return creds
+
+
+def get_channel_info(credentials: Credentials) -> Dict[str, Union[str, int]]:
+    """Fetch basic metadata for the authenticated YouTube channel."""
+    youtube = _build_youtube_client(credentials)
+    resp = (
+        youtube.channels()
+        .list(part="snippet,contentDetails,statistics", mine=True)
+        .execute()
+    )
+    items = resp.get("items", [])
+    if not items:
+        raise RuntimeError("No YouTube channel found for the authenticated credentials.")
+    ch = items[0]
+    snippet = ch.get("snippet", {})
+    stats = ch.get("statistics", {})
+    uploads_id = (
+        ch.get("contentDetails", {})
+        .get("relatedPlaylists", {})
+        .get("uploads", "")
+    )
+    return {
+        "channel_id": ch["id"],
+        "title": snippet.get("title", ""),
+        "custom_url": snippet.get("customUrl", ""),
+        "uploads_playlist_id": uploads_id,
+        "video_count": int(stats.get("videoCount", 0)),
+    }
+
+
+def choose_chunk_size(file_path: Path, explicit_chunk_size: Optional[int] = None) -> int:
+    """Select an optimal resumable chunk size based on file size."""
+    if explicit_chunk_size is not None and explicit_chunk_size > 0:
+        return explicit_chunk_size
+    try:
+        if file_path.is_file() and file_path.stat().st_size >= LARGE_FILE_THRESHOLD:
+            return LARGE_FILE_CHUNK_SIZE
+    except OSError:
+        pass
+    return CHUNK_SIZE
+
+
+def is_quota_or_limit_error(exc: Exception) -> bool:
+    """Return True if *exc* indicates YouTube daily quota / upload limit exhaustion."""
+    err_str = str(exc)
+    return any(
+        token in err_str
+        for token in (
+            "quotaExceeded",
+            "uploadLimitExceeded",
+            "rateLimitExceeded",
+            "Video Uploads per day",
+        )
+    )
 
 
 @retry(attempts=3, backoff=2)
@@ -58,14 +149,32 @@ def upload_video_to_youtube(
     title: str = "",
     description: str = "",
     privacy_status: str = "private",
+    tags: Optional[List[str]] = None,
+    category_id: str = "22",
+    chunk_size: Optional[int] = None,
 ) -> str:
-    """Upload a single video file to YouTube and return the video ID."""
+    """Upload a single video file to YouTube and return the video ID.
+
+    Automatically scales resumable chunk size for large files and retries
+    transient 5xx errors mid-transfer without restarting from byte 0.
+    """
+    file_path = Path(file_path)
     if not title:
         title = file_path.stem
+    # YouTube title limit is 100 characters
+    if len(title) > 100:
+        title = title[:97] + "..."
     if not description:
         description = f"Uploaded by takeout-media-bridge on {datetime.now(timezone.utc).isoformat()}"
 
-    logging.info("Uploading %s to YouTube as '%s' (%s)", file_path, title, privacy_status)
+    resolved_chunk = choose_chunk_size(file_path, chunk_size)
+    logging.info(
+        "Uploading %s to YouTube as '%s' (%s, chunk=%dMB)",
+        file_path,
+        title,
+        privacy_status,
+        resolved_chunk // (1024 * 1024),
+    )
 
     youtube = _build_youtube_client(credentials)
 
@@ -73,8 +182,8 @@ def upload_video_to_youtube(
         "snippet": {
             "title": title,
             "description": description,
-            "tags": ["takeout", "google-photos"],
-            "categoryId": "22",
+            "tags": tags if tags is not None else ["takeout", "google-photos"],
+            "categoryId": category_id,
         },
         "status": {
             "privacyStatus": privacy_status,
@@ -83,7 +192,7 @@ def upload_video_to_youtube(
 
     media = MediaFileUpload(
         str(file_path),
-        chunksize=CHUNK_SIZE,
+        chunksize=resolved_chunk,
         resumable=True,
     )
 
@@ -94,10 +203,28 @@ def upload_video_to_youtube(
     )
 
     response = None
+    chunk_retry = 0
+    max_chunk_retries = 5
     while response is None:
-        status, response = request.next_chunk()
-        if status:
-            logging.debug("Upload progress: %d%%", int(status.progress() * 100))
+        try:
+            status, response = request.next_chunk()
+            chunk_retry = 0
+            if status:
+                logging.debug("Upload progress: %d%%", int(status.progress() * 100))
+        except HttpError as err:
+            if err.resp.status in RETRIABLE_HTTP_STATUS_CODES and chunk_retry < max_chunk_retries:
+                chunk_retry += 1
+                sleep_sec = min(2 ** chunk_retry, 30)
+                logging.warning(
+                    "Transient HTTP %s during chunk upload (retry %d/%d in %ds)...",
+                    err.resp.status,
+                    chunk_retry,
+                    max_chunk_retries,
+                    sleep_sec,
+                )
+                time.sleep(sleep_sec)
+                continue
+            raise
 
     video_id = response["id"]
     logging.info("Upload complete. YouTube video ID: %s", video_id)

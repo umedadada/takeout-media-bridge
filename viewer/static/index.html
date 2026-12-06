@@ -1,0 +1,469 @@
+<!DOCTYPE html>
+<html lang="ja" class="h-full">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>R2 Photos - Google Photos Viewer</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Leaflet Map CSS & JS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <!-- Custom Styles -->
+  <link rel="stylesheet" href="/static/styles.css">
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            gpBlue: '#1a73e8',
+            gpDarkBg: '#202124',
+            gpDarkSurface: '#2d2f31',
+            gpDarkHover: '#3c4043'
+          }
+        }
+      }
+    }
+  </script>
+</head>
+<body class="h-full bg-white dark:bg-gpDarkBg text-gray-900 dark:text-gray-100 flex flex-col overflow-hidden transition-colors duration-200">
+
+  <!-- ================= TOP NAVIGATION BAR ================= -->
+  <header class="h-16 border-b border-gray-200 dark:border-gray-800 px-4 flex items-center justify-between gap-4 flex-shrink-0 z-20 bg-white/95 dark:bg-gpDarkBg/95 backdrop-blur">
+    <!-- Left: Brand & Mobile Sidebar Toggle -->
+    <div class="flex items-center gap-3">
+      <button id="btn-toggle-sidebar" class="p-2 rounded-full hover:bg-gray-100 dark:hover:bg-gpDarkHover transition" title="サイドバー切替">
+        <i data-lucide="menu" class="w-5 h-5 text-gray-600 dark:text-gray-300"></i>
+      </button>
+      <div class="flex items-center gap-2.5 cursor-pointer" onclick="navigate('photos')">
+        <!-- Google Photos Pinwheel SVG Icon -->
+        <svg class="w-8 h-8" viewBox="0 0 100 100">
+          <path d="M50 0 C50 27.6 27.6 50 0 50 L50 50 Z" fill="#EA4335" />
+          <path d="M100 50 C72.4 50 50 27.6 50 0 L50 50 Z" fill="#FBBC04" />
+          <path d="M50 100 C50 72.4 72.4 50 100 50 L50 50 Z" fill="#34A853" />
+          <path d="M0 50 C27.6 50 50 72.4 50 100 L50 50 Z" fill="#4285F4" />
+        </svg>
+        <span class="text-xl font-medium tracking-tight text-gray-700 dark:text-gray-200">
+          <span class="font-bold text-gpBlue">R2</span> Photos
+        </span>
+      </div>
+    </div>
+
+    <!-- Center: Search Bar -->
+    <div class="flex-1 max-w-2xl relative">
+      <div class="relative flex items-center">
+        <i data-lucide="search" class="w-5 h-5 absolute left-3.5 text-gray-400"></i>
+        <input
+          id="search-input"
+          type="text"
+          placeholder="写真、アルバム、日付を検索..."
+          class="w-full pl-11 pr-10 py-2.5 rounded-full bg-gray-100 dark:bg-gpDarkSurface hover:bg-gray-200/70 dark:hover:bg-gpDarkHover focus:bg-white dark:focus:bg-gpDarkSurface focus:ring-2 focus:ring-gpBlue outline-none text-sm transition"
+        />
+        <button id="search-clear-btn" class="hidden absolute right-3 p-1 rounded-full text-gray-400 hover:text-gray-600 dark:hover:text-gray-200">
+          <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+      </div>
+    </div>
+
+    <!-- Right: Actions & Tools -->
+    <div class="flex items-center gap-1.5 sm:gap-2">
+      <!-- Grid Zoom Selector -->
+      <div class="hidden sm:flex items-center bg-gray-100 dark:bg-gpDarkSurface rounded-full p-1 border border-gray-200 dark:border-gray-700">
+        <button id="btn-zoom-small" class="p-1.5 rounded-full hover:bg-white dark:hover:bg-gpDarkHover text-gray-600 dark:text-gray-300 transition" title="小グリッド">
+          <i data-lucide="grid-3x3" class="w-4 h-4"></i>
+        </button>
+        <button id="btn-zoom-medium" class="p-1.5 rounded-full bg-white dark:bg-gpDarkHover text-gpBlue shadow-sm transition" title="中グリッド">
+          <i data-lucide="layout-grid" class="w-4 h-4"></i>
+        </button>
+        <button id="btn-zoom-large" class="p-1.5 rounded-full hover:bg-white dark:hover:bg-gpDarkHover text-gray-600 dark:text-gray-300 transition" title="大グリッド">
+          <i data-lucide="square" class="w-4 h-4"></i>
+        </button>
+      </div>
+
+      <!-- Favorites Filter Toggle -->
+      <button id="btn-fav-filter" class="p-2.5 rounded-full hover:bg-gray-100 dark:hover:bg-gpDarkHover text-gray-600 dark:text-gray-300 transition relative" title="お気に入りのみ表示">
+        <i data-lucide="star" class="w-5 h-5"></i>
+      </button>
+
+      <!-- Sync with R2 Button -->
+      <button id="btn-sync-r2" class="p-2.5 rounded-full hover:bg-gray-100 dark:hover:bg-gpDarkHover text-gray-600 dark:text-gray-300 transition relative" title="R2と同期 / 再スキャン">
+        <i id="sync-icon" data-lucide="refresh-cw" class="w-5 h-5"></i>
+      </button>
+
+      <!-- Dark / Light Mode Toggle -->
+      <button id="btn-theme-toggle" class="p-2.5 rounded-full hover:bg-gray-100 dark:hover:bg-gpDarkHover text-gray-600 dark:text-gray-300 transition" title="テーマ切替">
+        <i id="theme-icon" data-lucide="moon" class="w-5 h-5"></i>
+      </button>
+
+      <!-- Settings Dialog Button -->
+      <button id="btn-open-settings" class="p-2.5 rounded-full hover:bg-gray-100 dark:hover:bg-gpDarkHover text-gray-600 dark:text-gray-300 transition" title="設定 / R2接続情報">
+        <i data-lucide="settings" class="w-5 h-5"></i>
+      </button>
+    </div>
+  </header>
+
+  <!-- ================= MAIN BODY LAYOUT ================= -->
+  <div class="flex flex-1 overflow-hidden relative">
+
+    <!-- ================= LEFT SIDEBAR ================= -->
+    <aside id="sidebar" class="w-64 border-r border-gray-200 dark:border-gray-800 flex flex-col justify-between py-4 px-3 flex-shrink-0 bg-white dark:bg-gpDarkBg transition-all duration-200 z-10">
+      <nav class="space-y-1">
+        <button onclick="navigate('photos')" class="nav-item flex items-center gap-4 w-full px-4 py-3 rounded-full text-sm font-medium text-gpBlue bg-blue-50 dark:bg-blue-900/20 transition" data-nav="photos">
+          <i data-lucide="image" class="w-5 h-5"></i>
+          <span>フォト</span>
+        </button>
+        <button onclick="navigate('albums')" class="nav-item flex items-center gap-4 w-full px-4 py-3 rounded-full text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gpDarkHover transition" data-nav="albums">
+          <i data-lucide="folder" class="w-5 h-5"></i>
+          <span>アルバム</span>
+        </button>
+        <button onclick="navigate('favorites')" class="nav-item flex items-center gap-4 w-full px-4 py-3 rounded-full text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gpDarkHover transition" data-nav="favorites">
+          <i data-lucide="star" class="w-5 h-5"></i>
+          <span>お気に入り</span>
+        </button>
+        <button onclick="navigate('map')" class="nav-item flex items-center gap-4 w-full px-4 py-3 rounded-full text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gpDarkHover transition" data-nav="map">
+          <i data-lucide="map-pin" class="w-5 h-5"></i>
+          <span>撮影地マップ</span>
+        </button>
+        <button onclick="navigate('stats')" class="nav-item flex items-center gap-4 w-full px-4 py-3 rounded-full text-sm font-medium text-gray-700 dark:text-gray-300 hover:bg-gray-100 dark:hover:bg-gpDarkHover transition" data-nav="stats">
+          <i data-lucide="bar-chart-2" class="w-5 h-5"></i>
+          <span>ライブラリ統計</span>
+        </button>
+      </nav>
+
+      <!-- Bottom Storage Card -->
+      <div class="mt-auto px-4 py-4 rounded-2xl bg-gray-50 dark:bg-gpDarkSurface border border-gray-200 dark:border-gray-700/60 text-xs">
+        <div class="flex items-center justify-between mb-2">
+          <span class="font-medium text-gray-700 dark:text-gray-200 flex items-center gap-1.5">
+            <i data-lucide="cloud" class="w-4 h-4 text-gpBlue"></i> Cloudflare R2
+          </span>
+          <span id="storage-status-badge" class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-300">
+            確認中
+          </span>
+        </div>
+        <div class="w-full bg-gray-200 dark:bg-gray-700 h-1.5 rounded-full overflow-hidden mb-2">
+          <div id="storage-progress-bar" class="bg-gpBlue h-full rounded-full transition-all duration-500" style="width: 5%"></div>
+        </div>
+        <div class="flex justify-between text-gray-500 dark:text-gray-400">
+          <span id="storage-used-text">0 MB 使用中</span>
+          <span id="storage-count-text">0 枚</span>
+        </div>
+        <div class="mt-2 pt-2 border-t border-gray-200 dark:border-gray-700/60 flex items-center justify-between text-[11px] text-gray-500 dark:text-gray-400">
+          <span>無料枠リクエスト</span>
+          <span id="sidebar-r2-requests-text" class="text-green-600 dark:text-green-400 font-semibold">99.9% 残り</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- ================= MAIN CONTENT VIEWPORT ================= -->
+    <main id="main-scroll" class="flex-1 overflow-y-auto relative scroll-smooth px-4 sm:px-8 py-6">
+
+      <!-- Banner: Demo mode / R2 unconfigured notice -->
+      <div id="demo-banner" class="hidden mb-6 p-4 rounded-2xl bg-gradient-to-r from-blue-500/10 via-indigo-500/10 to-purple-500/10 border border-blue-200 dark:border-blue-900 flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div class="flex items-center gap-3">
+          <div class="p-2.5 rounded-full bg-gpBlue/20 text-gpBlue">
+            <i data-lucide="sparkles" class="w-6 h-6"></i>
+          </div>
+          <div>
+            <h4 class="font-semibold text-sm sm:text-base text-gray-900 dark:text-white">R2写真ライブラリのセットアップ</h4>
+            <p class="text-xs sm:text-sm text-gray-600 dark:text-gray-300">R2の設定を行うか、サンプル写真を1クリックで生成してGoogleフォトUIをすぐ体験できます。</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="btn-generate-demo" class="px-4 py-2 rounded-full bg-gpBlue text-white text-xs sm:text-sm font-medium hover:bg-blue-600 shadow-sm transition flex items-center gap-1.5">
+            <i data-lucide="wand-2" class="w-4 h-4"></i> サンプル生成
+          </button>
+          <button onclick="openSettingsModal()" class="px-4 py-2 rounded-full bg-white dark:bg-gpDarkSurface border border-gray-300 dark:border-gray-600 text-xs sm:text-sm font-medium hover:bg-gray-50 dark:hover:bg-gpDarkHover transition">
+            R2設定
+          </button>
+        </div>
+      </div>
+
+      <!-- Sync progress bar toast -->
+      <div id="sync-toast" class="hidden fixed bottom-6 left-1/2 -translate-x-1/2 bg-gray-900/90 text-white px-5 py-3 rounded-full shadow-2xl flex items-center gap-3 text-sm z-40 backdrop-blur">
+        <i data-lucide="loader" class="w-5 h-5 animate-spin text-gpBlue"></i>
+        <span id="sync-toast-text">R2をスキャン中... (0件)</span>
+      </div>
+
+      <!-- VIEW 1: Photos Timeline View -->
+      <section id="view-photos" class="space-y-6 pb-20">
+        <!-- Active Filter Indicator (e.g. Year filter from quickbar) -->
+        <div id="filter-indicator" class="hidden flex items-center justify-between p-3 px-4 rounded-2xl bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 text-sm">
+          <div class="flex items-center gap-2">
+            <i data-lucide="calendar" class="w-4 h-4 text-gpBlue"></i>
+            <span id="filter-indicator-text" class="font-medium text-gray-800 dark:text-gray-200">2020年の写真</span>
+          </div>
+          <button id="btn-clear-year-filter" class="flex items-center gap-1 text-xs font-semibold text-gpBlue hover:underline px-2 py-1 rounded-lg hover:bg-blue-100 dark:hover:bg-blue-800/40 transition">
+            <span>すべて表示</span>
+            <i data-lucide="x" class="w-3.5 h-3.5"></i>
+          </button>
+        </div>
+
+        <!-- Photo timeline groups populated by JavaScript -->
+        <div id="timeline-container" class="space-y-8"></div>
+        <!-- Infinite scroll loader -->
+        <div id="timeline-loader" class="hidden py-8 flex justify-center items-center gap-2 text-gray-400">
+          <i data-lucide="loader-2" class="w-6 h-6 animate-spin"></i>
+          <span class="text-sm">写真を読み込み中...</span>
+        </div>
+        <!-- Empty state -->
+        <div id="empty-state" class="hidden py-24 text-center">
+          <div class="w-20 h-20 mx-auto mb-4 rounded-full bg-gray-100 dark:bg-gpDarkSurface flex items-center justify-center text-gray-400">
+            <i data-lucide="image-off" class="w-10 h-10"></i>
+          </div>
+          <h3 class="text-lg font-medium text-gray-700 dark:text-gray-300">写真がありません</h3>
+          <p class="text-sm text-gray-500 mt-1">R2から写真を同期するか、サンプル写真を生成してください。</p>
+        </div>
+      </section>
+
+      <!-- VIEW 2: Albums View -->
+      <section id="view-albums" class="hidden space-y-6 pb-20">
+        <div class="flex items-center justify-between">
+          <h2 class="text-2xl font-bold tracking-tight">アルバム</h2>
+          <span id="albums-count-badge" class="text-sm text-gray-500">0 件のアルバム</span>
+        </div>
+        <div id="albums-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-6"></div>
+      </section>
+
+      <!-- VIEW 3: Map View -->
+      <section id="view-map" class="hidden h-[calc(100vh-8rem)] pb-6 flex flex-col">
+        <div class="flex items-center justify-between mb-4">
+          <div>
+            <h2 class="text-2xl font-bold tracking-tight">撮影地マップ</h2>
+            <p class="text-xs text-gray-500">GPS位置情報が記録されている写真を表示しています</p>
+          </div>
+          <span id="map-photo-count" class="text-sm text-gray-500 font-medium">0 箇所の写真</span>
+        </div>
+        <div id="map-container" class="flex-1 rounded-2xl overflow-hidden shadow-sm border border-gray-200 dark:border-gray-800"></div>
+      </section>
+
+      <!-- VIEW 4: Statistics View -->
+      <section id="view-stats" class="hidden space-y-8 pb-20 max-w-4xl mx-auto">
+        <div>
+          <h2 class="text-2xl font-bold tracking-tight">ライブラリ統計</h2>
+          <p class="text-xs text-gray-500 mt-1">写真・動画の保管状況とメタデータ集計</p>
+        </div>
+        <div id="stats-cards" class="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-5"></div>
+
+        <!-- Cloudflare R2 Free Tier & Remaining Requests Dashboard -->
+        <div class="pt-4 border-t border-gray-200 dark:border-gray-800 space-y-4">
+          <div class="flex items-center justify-between">
+            <div>
+              <h3 class="text-xl font-bold tracking-tight flex items-center gap-2">
+                <i data-lucide="cloud" class="w-5 h-5 text-gpBlue"></i>
+                Cloudflare R2 無料枠 & 残りリクエスト数
+              </h3>
+              <p class="text-xs text-gray-500 mt-0.5">当月（毎月1日リセット）の無料枠制限と残り利用可能リクエスト</p>
+            </div>
+            <span id="r2-usage-month-badge" class="px-3 py-1 rounded-full text-xs font-semibold bg-blue-50 dark:bg-blue-900/30 text-gpBlue">
+              今月
+            </span>
+          </div>
+
+          <div id="r2-free-tier-cards" class="grid grid-cols-1 md:grid-cols-2 gap-5">
+            <!-- Dynamic Cards for Class A and Class B -->
+          </div>
+
+          <div class="p-4 rounded-2xl bg-gray-50 dark:bg-gpDarkSurface border border-gray-200 dark:border-gray-700/60 text-xs text-gray-500 dark:text-gray-400 space-y-1">
+            <p class="font-medium text-gray-700 dark:text-gray-200">💡 Cloudflare R2 の無料枠仕様（月間）:</p>
+            <ul class="list-disc list-inside space-y-0.5">
+              <li><strong>Class A 操作 (100万回/月)</strong>: オブジェクトのリスト一覧取得 (ListObjects)、アップロード (PutObject) 等</li>
+              <li><strong>Class B 操作 (1,000万回/月)</strong>: 写真や動画の読み取り・表示 (GetObject)、ヘッダー確認 (HeadObject) 等</li>
+              <li><strong>データ転送量 (Egress)</strong>: R2はエグレス料金が完全無料（$0/GB）です。</li>
+              <li><strong>サムネイルキャッシュ</strong>: 一度読み込まれたサムネイルはローカルに保存されるため、2回目以降の表示ではR2リクエストを消費しません。</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- ================= TIMELINE QUICK SCROLLER (RIGHT BAR) ================= -->
+    <div id="timeline-quickbar" class="timeline-bar">
+      <div id="timeline-quickbar-inner" class="timeline-bar-inner"></div>
+    </div>
+  </div>
+
+  <!-- ================= FULLSCREEN LIGHTBOX MODAL ================= -->
+  <div id="lightbox" class="hidden fixed inset-0 z-50 flex lightbox-backdrop select-none">
+    <!-- Main Photo/Video Viewer Canvas -->
+    <div class="flex-1 relative flex flex-col h-full overflow-hidden">
+      <!-- Lightbox Header Controls -->
+      <div class="h-16 px-4 flex items-center justify-between text-white bg-gradient-to-b from-black/60 to-transparent z-10 flex-shrink-0">
+        <div class="flex items-center gap-3">
+          <button id="lb-btn-close" class="p-2 rounded-full hover:bg-white/20 transition" title="閉じる (Esc)">
+            <i data-lucide="arrow-left" class="w-6 h-6"></i>
+          </button>
+          <div>
+            <h4 id="lb-title" class="font-medium text-sm sm:text-base truncate max-w-xs sm:max-w-md">IMG_0001.jpg</h4>
+            <p id="lb-date" class="text-xs text-gray-300">2024年10月28日 14:30</p>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-1 sm:gap-2">
+          <!-- Favorite -->
+          <button id="lb-btn-fav" class="p-2 rounded-full hover:bg-white/20 transition" title="お気に入り (f)">
+            <i id="lb-fav-icon" data-lucide="star" class="w-5 h-5"></i>
+          </button>
+          <!-- Download -->
+          <a id="lb-btn-download" href="#" download class="p-2 rounded-full hover:bg-white/20 transition" title="ダウンロード">
+            <i data-lucide="download" class="w-5 h-5"></i>
+          </a>
+          <!-- Fullscreen -->
+          <button id="lb-btn-fullscreen" class="p-2 rounded-full hover:bg-white/20 transition" title="全画面表示">
+            <i data-lucide="maximize" class="w-5 h-5"></i>
+          </button>
+          <!-- Info Panel Toggle -->
+          <button id="lb-btn-info" class="p-2 rounded-full hover:bg-white/20 transition" title="情報インスペクター (i)">
+            <i data-lucide="info" class="w-5 h-5"></i>
+          </button>
+        </div>
+      </div>
+
+      <!-- Center Media Container -->
+      <div class="flex-1 flex items-center justify-center relative p-2 sm:p-6 overflow-hidden">
+        <!-- Previous Arrow -->
+        <button id="lb-btn-prev" class="absolute left-4 p-3 rounded-full bg-black/40 hover:bg-black/70 text-white transition z-10" title="前の写真 (←)">
+          <i data-lucide="chevron-left" class="w-8 h-8"></i>
+        </button>
+
+        <!-- Image or Video Element -->
+        <div id="lb-media-wrapper" class="w-full h-full flex items-center justify-center">
+          <img id="lb-image" src="" alt="" class="max-w-full max-h-full object-contain transition-transform duration-200" />
+          <video id="lb-video" src="" controls class="hidden max-w-full max-h-full"></video>
+        </div>
+
+        <!-- Next Arrow -->
+        <button id="lb-btn-next" class="absolute right-4 p-3 rounded-full bg-black/40 hover:bg-black/70 text-white transition z-10" title="次の写真 (→)">
+          <i data-lucide="chevron-right" class="w-8 h-8"></i>
+        </button>
+      </div>
+    </div>
+
+    <!-- Inspector Side Panel (Exif, Takeout Metadata, Map) -->
+    <aside id="lb-info-panel" class="w-80 sm:w-96 bg-white dark:bg-gpDarkSurface border-l border-gray-200 dark:border-gray-800 text-gray-800 dark:text-gray-200 overflow-y-auto p-6 flex flex-col gap-6 transition-all duration-200 flex-shrink-0">
+      <div class="flex items-center justify-between pb-3 border-b border-gray-200 dark:border-gray-700">
+        <h3 class="font-bold text-lg">詳細情報</h3>
+        <button id="lb-btn-close-info" class="p-1 rounded-full hover:bg-gray-100 dark:hover:bg-gpDarkHover">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <!-- Date & Time -->
+      <div class="flex items-start gap-3">
+        <i data-lucide="calendar" class="w-5 h-5 text-gray-500 mt-0.5"></i>
+        <div>
+          <p id="info-date" class="font-medium text-sm">2024年10月28日</p>
+          <p id="info-time" class="text-xs text-gray-500">14:30:00 (GMT+9)</p>
+        </div>
+      </div>
+
+      <!-- File Details -->
+      <div class="flex items-start gap-3">
+        <i data-lucide="image" class="w-5 h-5 text-gray-500 mt-0.5"></i>
+        <div class="space-y-0.5 text-xs">
+          <p id="info-filename" class="font-medium text-sm break-all">IMG_1234.jpg</p>
+          <p id="info-dimensions" class="text-gray-500">1200 x 800 • 2.4 MP</p>
+          <p id="info-filesize" class="text-gray-500">1.8 MB</p>
+        </div>
+      </div>
+
+      <!-- Camera / Shooting Info -->
+      <div id="info-camera-section" class="flex items-start gap-3">
+        <i data-lucide="camera" class="w-5 h-5 text-gray-500 mt-0.5"></i>
+        <div class="space-y-0.5 text-xs">
+          <p id="info-camera" class="font-medium text-sm">Sony α7 IV</p>
+          <p id="info-lens" class="text-gray-500">FE 24-70mm F2.8 GM II</p>
+          <p id="info-exposure" class="text-gray-500">f/2.8 • 1/250秒 • 35mm • ISO 100</p>
+        </div>
+      </div>
+
+      <!-- Album Info -->
+      <div id="info-album-section" class="flex items-start gap-3">
+        <i data-lucide="folder" class="w-5 h-5 text-gray-500 mt-0.5"></i>
+        <div class="text-xs">
+          <p class="text-gray-400">アルバム</p>
+          <p id="info-album" class="font-medium text-sm text-gpBlue">Tokyo Trip 2024</p>
+        </div>
+      </div>
+
+      <!-- Location / Mini Map -->
+      <div id="info-geo-section" class="space-y-2">
+        <div class="flex items-center gap-2 text-sm font-medium">
+          <i data-lucide="map-pin" class="w-4 h-4 text-gpBlue"></i>
+          <span>撮影場所</span>
+        </div>
+        <div id="info-map" class="h-44 w-full rounded-xl overflow-hidden border border-gray-200 dark:border-gray-700"></div>
+        <p id="info-coords" class="text-[11px] text-gray-400"></p>
+      </div>
+
+      <!-- Takeout Description / Title -->
+      <div id="info-takeout-section" class="space-y-1 text-xs">
+        <p class="text-gray-400">Google Takeout メタデータ</p>
+        <p id="info-takeout-desc" class="italic text-gray-600 dark:text-gray-300"></p>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ================= SETTINGS & R2 CONFIG MODAL ================= -->
+  <div id="settings-modal" class="hidden fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4 backdrop-blur-sm">
+    <div class="bg-white dark:bg-gpDarkSurface rounded-3xl max-w-lg w-full p-6 shadow-2xl border border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-200 space-y-6">
+      <div class="flex items-center justify-between pb-3 border-b border-gray-200 dark:border-gray-700">
+        <div class="flex items-center gap-2.5">
+          <i data-lucide="cloud" class="w-6 h-6 text-gpBlue"></i>
+          <h3 class="text-xl font-bold">R2 接続 & 設定</h3>
+        </div>
+        <button onclick="closeSettingsModal()" class="p-1 rounded-full hover:bg-gray-100 dark:hover:bg-gpDarkHover">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <div class="space-y-4 text-xs sm:text-sm">
+        <div>
+          <label class="block font-medium mb-1">R2 Endpoint URL</label>
+          <input id="cfg-endpoint" type="text" placeholder="https://<account_id>.r2.cloudflarestorage.com" class="w-full px-3 py-2 rounded-xl bg-gray-50 dark:bg-gpDarkBg border border-gray-300 dark:border-gray-700 focus:ring-2 focus:ring-gpBlue outline-none font-mono text-xs" />
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium mb-1">Access Key ID</label>
+            <input id="cfg-key-id" type="text" placeholder="R2 Access Key" class="w-full px-3 py-2 rounded-xl bg-gray-50 dark:bg-gpDarkBg border border-gray-300 dark:border-gray-700 focus:ring-2 focus:ring-gpBlue outline-none font-mono text-xs" />
+          </div>
+          <div>
+            <label class="block font-medium mb-1">Secret Access Key</label>
+            <input id="cfg-secret" type="password" placeholder="R2 Secret Key" class="w-full px-3 py-2 rounded-xl bg-gray-50 dark:bg-gpDarkBg border border-gray-300 dark:border-gray-700 focus:ring-2 focus:ring-gpBlue outline-none font-mono text-xs" />
+          </div>
+        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block font-medium mb-1">Bucket 名</label>
+            <input id="cfg-bucket" type="text" placeholder="takeout-media-archive" class="w-full px-3 py-2 rounded-xl bg-gray-50 dark:bg-gpDarkBg border border-gray-300 dark:border-gray-700 focus:ring-2 focus:ring-gpBlue outline-none font-mono text-xs" />
+          </div>
+          <div>
+            <label class="block font-medium mb-1">Key Prefix</label>
+            <input id="cfg-prefix" type="text" placeholder="takeout/" class="w-full px-3 py-2 rounded-xl bg-gray-50 dark:bg-gpDarkBg border border-gray-300 dark:border-gray-700 focus:ring-2 focus:ring-gpBlue outline-none font-mono text-xs" />
+          </div>
+        </div>
+        <div>
+          <label class="block font-medium mb-1">公開ドメイン / R2 dev URL (任意)</label>
+          <input id="cfg-public-url" type="text" placeholder="https://pub-xxxxxx.r2.dev (省略時は直接ストリーミング)" class="w-full px-3 py-2 rounded-xl bg-gray-50 dark:bg-gpDarkBg border border-gray-300 dark:border-gray-700 focus:ring-2 focus:ring-gpBlue outline-none font-mono text-xs" />
+        </div>
+      </div>
+
+      <div id="cfg-status-message" class="text-xs p-3 rounded-xl bg-gray-100 dark:bg-gpDarkBg hidden"></div>
+
+      <div class="flex items-center justify-between pt-2">
+        <button id="btn-save-config" class="px-5 py-2.5 rounded-full bg-gpBlue hover:bg-blue-600 text-white font-medium text-xs sm:text-sm transition shadow">
+          保存してテスト
+        </button>
+        <button onclick="closeSettingsModal()" class="px-4 py-2.5 rounded-full hover:bg-gray-100 dark:hover:bg-gpDarkHover text-xs sm:text-sm transition">
+          閉じる
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main JavaScript App -->
+  <script src="/static/app.js"></script>
+</body>
+</html>

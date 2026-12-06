@@ -192,7 +192,47 @@ def main() -> None:
         default=None,
         help="Path to write a JSON error report of failed files",
     )
+    parser.add_argument(
+        "--viewer",
+        action="store_true",
+        help="Launch the Google Photos-like web viewer for R2 media",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8080,
+        help="Port for the web viewer (default: 8080)",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host for the web viewer (default: 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--demo",
+        action="store_true",
+        help="Generate sample photos on viewer startup if library is empty",
+    )
     args = parser.parse_args()
+
+    if args.viewer:
+        import uvicorn
+        from viewer.db import get_stats
+        from viewer.demo_generator import generate_demo_library
+
+        if args.demo:
+            stats = get_stats()
+            if stats.get("total_count", 0) == 0:
+                print("📸 Generating initial demo photo library...")
+                count = generate_demo_library()
+                print(f"✨ Generated {count} demo photos.")
+
+        print("=" * 60)
+        print("🌟 R2 Photos - Google Photos style Web Viewer")
+        print(f"🔗 Running at: http://{args.host}:{args.port}")
+        print("=" * 60)
+        uvicorn.run("viewer.app:app", host=args.host, port=args.port, log_level="info")
+        return
 
     urls = _collect_urls(args)
     local_archives = [Path(p).expanduser().resolve() for p in (args.archive or [])]

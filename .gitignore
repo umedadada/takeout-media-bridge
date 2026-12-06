@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# Data and Cache
+data/
+*.db
+*.sqlite3
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Logs & temp
+logs/
+*.log
+failed_uploads.json
+upload_manifest.json
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Secrets & local credentials (NEVER COMMIT)
+config.json
+client_secret*.json
+youtube_credentials*.json*
+*.bak
+
+# Large generated manifests / reports
+rollback_manifest.json
+organize_failures.json
