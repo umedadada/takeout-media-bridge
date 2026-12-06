@@ -39,6 +39,31 @@ interface UploadDao {
     @Query(
         """
         UPDATE upload_records
+        SET status = 'failed', errorMessage = :errorMessage, updatedAt = :updatedAt
+        WHERE fingerprint = :fingerprint
+        """
+    )
+    suspend fun markFailed(
+        fingerprint: String,
+        errorMessage: String?,
+        updatedAt: Long = System.currentTimeMillis(),
+    )
+
+    @Query(
+        """
+        UPDATE upload_records
+        SET multipartUploadId = NULL, completedPartsJson = NULL, updatedAt = :updatedAt
+        WHERE fingerprint = :fingerprint
+        """
+    )
+    suspend fun clearMultipartCheckpoint(
+        fingerprint: String,
+        updatedAt: Long = System.currentTimeMillis(),
+    )
+
+    @Query(
+        """
+        UPDATE upload_records
         SET multipartUploadId = :uploadId, completedPartsJson = :partsJson,
             status = 'in_progress', updatedAt = :updatedAt
         WHERE fingerprint = :fingerprint

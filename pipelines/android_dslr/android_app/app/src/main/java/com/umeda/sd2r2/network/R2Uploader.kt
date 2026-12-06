@@ -10,6 +10,8 @@ import com.umeda.sd2r2.domain.MediaClassifier
 import com.umeda.sd2r2.domain.ScannedMediaItem
 import com.umeda.sd2r2.network.AwsSigV4Signer.toHex
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -48,7 +50,16 @@ class R2Uploader(
         onBytesSent: (bytesSentForItem: Long) -> Unit,
     ): String = withContext(Dispatchers.IO) {
         val existing = uploadDao.findByFingerprint(item.fingerprint)
-        val initialEntity = existing ?: UploadRecordEntity(
+        if (existing?.status == "uploaded") {
+            onBytesSent(item.sizeBytes)
+            return@withContext existing.etag.orEmpty()
+        }
+
+        val initialEntity = existing?.copy(
+            status = "in_progress",
+            errorMessage = null,
+            updatedAt = System.currentTimeMillis(),
+        ) ?: UploadRecordEntity(
             fingerprint = item.fingerprint,
             relativePath = item.relativePath,
             filename = item.filename,
@@ -83,8 +94,10 @@ class R2Uploader(
     }
 
     private fun buildCustomMetadataHeaders(item: ScannedMediaItem, isMultipart: Boolean): Map<String, String> {
+        val rawDevice = "${Build.MANUFACTURER}-${Build.MODEL}".replace(" ", "_")
+        val safeDevice = rawDevice.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "android" }
         val map = linkedMapOf(
-            "x-amz-meta-source-device" to "${Build.MANUFACTURER}-${Build.MODEL}".replace(" ", "_"),
+            "x-amz-meta-source-device" to safeDevice,
             "x-amz-meta-original-path" to AwsSigV4Signer.awsUriEncode(item.relativePath),
             "x-amz-meta-captured-at" to MediaClassifier.formatIsoUtc(item.lastModified),
         )
@@ -132,7 +145,7 @@ class R2Uploader(
                 throw IOException("R2 PUT 失敗 (${resp.code}): ${resp.body?.string().orEmpty()}")
             }
             val remoteEtag = resp.header("ETag")?.trim('"') ?: ""
-            if (remoteEtag.isNotEmpty() && remoteEtag != expectedEtag) {
+            if (remoteEtag.isNotEmpty() && !remoteEtag.equals(expectedEtag, ignoreCase = true)) {
                 throw IOException("ETag不一致: local=$expectedEtag, remote=$remoteEtag")
             }
             onBytesSent(bytes.size.toLong())
@@ -145,6 +158,7 @@ class R2Uploader(
         item: ScannedMediaItem,
         existingRecord: UploadRecordEntity?,
         onBytesSent: (Long) -> Unit,
+        allowResetOnStaleUpload: Boolean = true,
     ): String {
         val completedMap = parseCompletedParts(existingRecord?.completedPartsJson).associateBy { it.partNumber }.toMutableMap()
         val uploadId = existingRecord?.multipartUploadId?.takeIf { it.isNotBlank() }
@@ -156,53 +170,69 @@ class R2Uploader(
         var partNumber = 1
         var totalSent = 0L
 
-        context.contentResolver.openInputStream(item.uri)?.use { input ->
-            while (true) {
-                val bytesRead = readFully(input, buffer)
-                if (bytesRead <= 0) break
+        try {
+            context.contentResolver.openInputStream(item.uri)?.use { input ->
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val bytesRead = readFully(input, buffer)
+                    if (bytesRead <= 0) break
 
-                val alreadyDone = completedMap[partNumber]
-                if (alreadyDone != null) {
+                    val alreadyDone = completedMap[partNumber]
+                    if (alreadyDone != null) {
+                        totalSent += bytesRead
+                        onBytesSent(totalSent)
+                        partNumber++
+                        continue
+                    }
+
+                    val partMd5Bytes = AwsSigV4Signer.md5Bytes(buffer, 0, bytesRead)
+                    val partEtag = uploadPart(
+                        settings = settings,
+                        r2Key = item.r2Key,
+                        uploadId = uploadId,
+                        partNumber = partNumber,
+                        data = buffer,
+                        length = bytesRead,
+                        md5Bytes = partMd5Bytes,
+                    )
+
+                    completedMap[partNumber] = CompletedPart(
+                        partNumber = partNumber,
+                        etag = partEtag,
+                        md5Hex = partMd5Bytes.toHex(),
+                    )
+                    uploadDao.updateMultipartCheckpoint(
+                        item.fingerprint,
+                        uploadId,
+                        serializeCompletedParts(completedMap.values.sortedBy { it.partNumber }),
+                    )
+
                     totalSent += bytesRead
                     onBytesSent(totalSent)
                     partNumber++
-                    continue
                 }
-
-                val partMd5Bytes = AwsSigV4Signer.md5Bytes(buffer, 0, bytesRead)
-                val partEtag = uploadPart(
-                    settings = settings,
-                    r2Key = item.r2Key,
-                    uploadId = uploadId,
-                    partNumber = partNumber,
-                    data = buffer,
-                    length = bytesRead,
-                    md5Bytes = partMd5Bytes,
-                )
-
-                completedMap[partNumber] = CompletedPart(
-                    partNumber = partNumber,
-                    etag = partEtag,
-                    md5Hex = partMd5Bytes.toHex(),
-                )
-                uploadDao.updateMultipartCheckpoint(
-                    item.fingerprint,
-                    uploadId,
-                    serializeCompletedParts(completedMap.values.sortedBy { it.partNumber }),
-                )
-
-                totalSent += bytesRead
-                onBytesSent(totalSent)
-                partNumber++
-            }
-        } ?: throw IOException("SDカードからファイルを読み込めません: ${item.relativePath}")
+            } ?: throw IOException("SDカードからファイルを読み込めません: ${item.relativePath}")
+        } catch (stale: StaleMultipartUploadException) {
+            if (!allowResetOnStaleUpload) throw stale
+            uploadDao.clearMultipartCheckpoint(item.fingerprint)
+            return uploadMultipartResumable(
+                settings = settings,
+                item = item,
+                existingRecord = null,
+                onBytesSent = onBytesSent,
+                allowResetOnStaleUpload = false,
+            )
+        }
 
         val sortedParts = completedMap.values.sortedBy { it.partNumber }
+        if (sortedParts.isEmpty()) {
+            throw IOException("送信可能なパートがありません: ${item.relativePath}")
+        }
         val remoteEtag = completeMultipartUpload(settings, item.r2Key, uploadId, sortedParts)
         val expectedMultipartEtag = AwsSigV4Signer.computeMultipartEtag(
             sortedParts.map { AwsSigV4Signer.hexToBytes(it.md5Hex) },
         )
-        if (remoteEtag.isNotEmpty() && remoteEtag != expectedMultipartEtag) {
+        if (remoteEtag.isNotEmpty() && !remoteEtag.equals(expectedMultipartEtag, ignoreCase = true)) {
             throw IOException("Multipart ETag不一致: local=$expectedMultipartEtag, remote=$remoteEtag")
         }
         return remoteEtag.ifEmpty { expectedMultipartEtag }
@@ -269,7 +299,11 @@ class R2Uploader(
 
         client.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
-                throw IOException("Part #$partNumber 送信失敗 (${resp.code}): ${resp.body?.string().orEmpty()}")
+                val errBody = resp.body?.string().orEmpty()
+                if (resp.code == 404 && errBody.contains("NoSuchUpload", ignoreCase = true)) {
+                    throw StaleMultipartUploadException("期限切れのマルチパートセッションを再初期化します: $errBody")
+                }
+                throw IOException("Part #$partNumber 送信失敗 (${resp.code}): $errBody")
             }
             val remoteEtag = resp.header("ETag")?.trim('"')
                 ?: throw IOException("Part #$partNumber 応答に ETag がありません")
@@ -359,4 +393,6 @@ class R2Uploader(
     companion object {
         const val MULTIPART_CHUNK_SIZE = 16 * 1024 * 1024 // 16 MB
     }
+
+    private class StaleMultipartUploadException(message: String) : IOException(message)
 }

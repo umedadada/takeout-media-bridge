@@ -12,11 +12,11 @@ Android 端末に USB-OTG SD カードリーダーを挿すだけで、一眼レ
 ## ビルド方法
 
 ### 方法 1：Android Studio（推奨）
-1. Android Studio で `/Users/umeda.yoshinao/sandbox/sd2r2-android` を開く
+1. Android Studio で `pipelines/android_dslr/android_app` を開く
 2. Gradle Sync 完了後、`Run 'app'` または `Build > Build APK(s)` を実行
 
 ### 方法 2：GitHub Actions（ローカルに Android Studio 不要）
-このディレクトリを GitHub リポジトリへ Push すると、`.github/workflows/build-apk.yml` が自動で単体テストと APK ビルドを実行し、`sd2r2-debug-apk` としてダウンロード可能になります。
+`pipelines/android_dslr/android_app/ci-template/build-android-apk.yml` をリポジトリ直下の `.github/workflows/build-android-apk.yml` に配置（GitHub Web UI または `workflow` スコープ付き PAT で追加）すると、Push / 手動実行で単体テストと APK ビルドが走り、`sd2r2-debug-apk` としてダウンロード可能になります。
 
 ## 初期設定用 JSON フォーマット
 アプリの「設定」タブ →「JSON を貼り付けて一括入力」に以下を貼り付けます：

@@ -114,6 +114,9 @@ class UploadForegroundService : Service() {
                 if (settings.wifiOnly && !isWifiConnected(this)) {
                     throw IllegalStateException("Wi-Fi 接続が切れたため中断しました")
                 }
+                if (settings.chargingOnly && !isCharging(this)) {
+                    throw IllegalStateException("充電が解除されたため中断しました")
+                }
 
                 app.updateTransferState {
                     it.copy(currentFilename = item.filename)
@@ -148,10 +151,8 @@ class UploadForegroundService : Service() {
                     throw ce
                 } catch (e: Exception) {
                     failedCount++
-                    app.database.uploadDao().markFinished(
+                    app.database.uploadDao().markFailed(
                         fingerprint = item.fingerprint,
-                        status = "failed",
-                        etag = null,
                         errorMessage = e.message ?: e.javaClass.simpleName,
                     )
                     app.updateTransferState {

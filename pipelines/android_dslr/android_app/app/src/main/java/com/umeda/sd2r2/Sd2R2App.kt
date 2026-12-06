@@ -11,6 +11,7 @@ import com.umeda.sd2r2.network.R2Uploader
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 data class TransferProgressState(
     val isRunning: Boolean = false,
@@ -41,7 +42,7 @@ class Sd2R2App : Application() {
     var pendingQueue: List<ScannedMediaItem> = emptyList()
 
     fun updateTransferState(transform: (TransferProgressState) -> TransferProgressState) {
-        _transferState.value = transform(_transferState.value)
+        _transferState.update(transform)
     }
 
     override fun onCreate() {

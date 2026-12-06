@@ -2,13 +2,14 @@ name: Build Android APK (SD2R2)
 
 on:
   push:
-    branches: [ main, master, 'feature/**' ]
+    branches: [ main, master, 'feature/**', 'feature-*' ]
     paths:
       - 'pipelines/android_dslr/android_app/**'
       - '.github/workflows/build-android-apk.yml'
   pull_request:
     paths:
       - 'pipelines/android_dslr/android_app/**'
+      - '.github/workflows/build-android-apk.yml'
   workflow_dispatch:
 
 jobs:

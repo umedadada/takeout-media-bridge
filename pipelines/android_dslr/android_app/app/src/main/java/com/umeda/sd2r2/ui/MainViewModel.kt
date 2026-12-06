@@ -52,6 +52,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (savedUri.isNotBlank()) {
             scanSavedSdCard()
         }
+        viewModelScope.launch {
+            var wasRunning = false
+            transferState.collect { state ->
+                if (wasRunning && !state.isRunning && _homeState.value.settings.savedTreeUri.isNotBlank()) {
+                    scanSavedSdCard()
+                }
+                wasRunning = state.isRunning
+            }
+        }
     }
 
     fun refreshNetworkStatus() {
