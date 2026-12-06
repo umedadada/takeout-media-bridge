@@ -7,3 +7,9 @@ jsonschema
 playwright
 pytest
 pytest-mock
+fastapi>=0.100.0
+uvicorn>=0.23.0
+pillow>=10.0.0
+pillow-heif>=0.14.0
+aiofiles>=23.0.0
+httpx>=0.24.0

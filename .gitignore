@@ -1,19 +1,31 @@
 # Credentials & Secrets (NEVER COMMIT)
 config.json
 client_secret*.json
-youtube_credentials.json
+youtube_credentials*.json*
 *credentials*.json
 token*.json
 *.pickle
 *.pem
 *.key
+*.bak
 .env
 .env.*
+
+# Data and Cache
+data/
+*.db
+*.sqlite3
 
 # Logs & Runtime Data
 logs/
 *.log
 chrome-profile/
+failed_uploads.json
+upload_manifest.json
+
+# Large generated manifests / reports
+rollback_manifest.json
+organize_failures.json
 
 # Temporary Archives & Media Files
 *.zip
@@ -23,11 +35,21 @@ chrome-profile/
 *.MOV
 *.mov
 
-# Python & OS
+# Python & Virtual Environment
 __pycache__/
 *.py[cod]
 *$py.class
-.pytest_cache/
+*.so
+.Python
 .venv/
 venv/
+ENV/
+
+# Testing & Coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS files
 .DS_Store
+Thumbs.db
