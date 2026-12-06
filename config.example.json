@@ -9,6 +9,20 @@
     "client_secrets_file": "client_secret.json",
     "credentials_file": "youtube_credentials.json"
   },
+  "youtube_channels": {
+    "ch_a": {
+      "client_secrets_file": "client_secret.json",
+      "credentials_file": "youtube_credentials.json",
+      "account_label": "main@gmail.com",
+      "enabled": true
+    },
+    "ch_c": {
+      "client_secrets_file": "client_secret_ch_c.json",
+      "credentials_file": "youtube_credentials_ch_c.json",
+      "account_label": "sub@gmail.com",
+      "enabled": true
+    }
+  },
   "amazon_photos": {
     "access_token": "<AMAZON_PHOTOS_OAUTH_TOKEN>",
     "upload_endpoint": "https://photos.amazon.com/api/v1/uploads"

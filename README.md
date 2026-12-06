@@ -123,6 +123,60 @@ Open your browser at `http://localhost:8080` to access:
 
 ---
 
+### 📺 Multi-Account YouTube Channels & Mirroring (`youtube_mirror.py`)
+
+`youtube_mirror.py` supports mirroring videos and playlists across any number of YouTube channels — including channels owned by **different Google accounts** and/or **separate GCP OAuth projects** (which gives each GCP project its own independent YouTube Data API daily quota).
+
+#### Adding a Channel from Another Google Account
+
+Choose either setup option:
+
+- **Option A (Quickest — share existing GCP project)**:
+  1. In Google Cloud Console → **Google Auth Platform → Audience → Test users**, add the other Google account's email address.
+  2. Run:
+     ```bash
+     python youtube_mirror.py --add-channel ch_c --account sub@gmail.com --no-browser --scan-after-auth
+     ```
+     Open the printed URL in a Chrome profile or incognito window logged into `sub@gmail.com`, authorize, and select the target YouTube channel.
+
+- **Option B (Recommended for large migrations — independent daily quota)**:
+  1. Sign in to Google Cloud Console with the other Google account, create a new project, enable **YouTube Data API v3**, and download a **Desktop app** OAuth 2.0 Client JSON (e.g. `~/Downloads/client_secret_sub.json`).
+  2. Run:
+     ```bash
+     python youtube_mirror.py --add-channel ch_c \
+       --client-secrets ~/Downloads/client_secret_sub.json \
+       --account sub@gmail.com \
+       --no-browser \
+       --scan-after-auth
+     ```
+     The external secret JSON is automatically copied to `client_secret_ch_c.json` and registered under `youtube_channels.ch_c` in `config.json`.
+
+#### Managing Channels & Syncing
+
+```bash
+# Check authentication status, account labels, and GCP quota groups
+python youtube_mirror.py --channels
+
+# Auto-assign the next channel slot name (e.g. ch_c, ch_d, ...)
+python youtube_mirror.py --add-channel --account another@gmail.com --no-browser
+
+# Temporarily disable / re-enable / remove a channel
+python youtube_mirror.py --disable-channel ch_c
+python youtube_mirror.py --enable-channel ch_c
+python youtube_mirror.py --remove-channel ch_c --purge-db
+
+# Scan & sync across all enabled channels (or specific targets)
+python youtube_mirror.py --scan
+python youtube_mirror.py --sync --target all --limit 85 --delay 15
+
+# Upload directly to a specific channel (or all) via bridge.py
+python bridge.py --from-r2 --youtube-channel ch_c
+python bridge.py --from-r2 --youtube-channel ch_a,ch_c
+python bridge.py --from-r2 --youtube-channel all
+```
+
+---
+
 ### Basic Execution
 
 ```bash

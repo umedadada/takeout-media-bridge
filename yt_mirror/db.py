@@ -34,6 +34,8 @@ def init_mirror_db(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
                 custom_url TEXT,
                 uploads_playlist_id TEXT,
                 video_count INTEGER DEFAULT 0,
+                account_label TEXT DEFAULT '',
+                gcp_project_id TEXT DEFAULT '',
                 last_scanned_at TEXT NOT NULL
             )
             """
@@ -136,7 +138,19 @@ def init_mirror_db(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
         )
 
     _migrate_legacy_playlist_columns(conn)
+    _migrate_channels_metadata_columns(conn)
     return conn
+
+
+def _migrate_channels_metadata_columns(conn: sqlite3.Connection) -> None:
+    """Add multi-account metadata columns to existing ``channels`` tables if missing."""
+    cur = conn.cursor()
+    cols = {r[1] for r in cur.execute("PRAGMA table_info(channels)").fetchall()}
+    with conn:
+        if "account_label" not in cols:
+            conn.execute("ALTER TABLE channels ADD COLUMN account_label TEXT DEFAULT ''")
+        if "gcp_project_id" not in cols:
+            conn.execute("ALTER TABLE channels ADD COLUMN gcp_project_id TEXT DEFAULT ''")
 
 
 def _migrate_legacy_playlist_columns(conn: sqlite3.Connection) -> None:
@@ -186,20 +200,30 @@ def list_registered_channels(conn: sqlite3.Connection) -> List[str]:
     return sorted(names)
 
 
-def upsert_channel(conn: sqlite3.Connection, channel_name: str, info: Dict[str, Any]) -> None:
+def upsert_channel(
+    conn: sqlite3.Connection,
+    channel_name: str,
+    info: Dict[str, Any],
+    account_label: Optional[str] = None,
+    gcp_project_id: Optional[str] = None,
+) -> None:
+    label_val = account_label if account_label is not None else str(info.get("account_label") or "")
+    proj_val = gcp_project_id if gcp_project_id is not None else str(info.get("gcp_project_id") or "")
     with conn:
         conn.execute(
             """
             INSERT INTO channels (
                 channel_name, channel_id, title, custom_url,
-                uploads_playlist_id, video_count, last_scanned_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                uploads_playlist_id, video_count, account_label, gcp_project_id, last_scanned_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(channel_name) DO UPDATE SET
                 channel_id=excluded.channel_id,
                 title=excluded.title,
                 custom_url=excluded.custom_url,
                 uploads_playlist_id=excluded.uploads_playlist_id,
                 video_count=excluded.video_count,
+                account_label=COALESCE(NULLIF(excluded.account_label, ''), channels.account_label),
+                gcp_project_id=COALESCE(NULLIF(excluded.gcp_project_id, ''), channels.gcp_project_id),
                 last_scanned_at=excluded.last_scanned_at
             """,
             (
@@ -209,9 +233,27 @@ def upsert_channel(conn: sqlite3.Connection, channel_name: str, info: Dict[str, 
                 info.get("custom_url", ""),
                 info.get("uploads_playlist_id", ""),
                 int(info.get("video_count", 0)),
+                label_val,
+                proj_val,
                 utcnow_iso(),
             ),
         )
+
+
+def delete_channel(conn: sqlite3.Connection, channel_name: str) -> Dict[str, int]:
+    """Remove all per-channel ledger records for *channel_name* without touching master records."""
+    counts: Dict[str, int] = {}
+    with conn:
+        for table in (
+            "channel_playlist_items",
+            "channel_playlists",
+            "channel_videos",
+            "ambiguous_matches",
+            "channels",
+        ):
+            cur = conn.execute(f"DELETE FROM {table} WHERE channel_name = ?", (channel_name,))
+            counts[table] = cur.rowcount
+    return counts
 
 
 def upsert_video_master(

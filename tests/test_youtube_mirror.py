@@ -322,3 +322,295 @@ def test_phase5_three_channel_unified_ingest(tmp_path):
     assert s["all_synced"] == 1
     assert s["playlists"]["all_playlists"] == 1
     conn.close()
+
+
+def _write_client_secret(path: Path, project_id: str, client_id: str) -> Path:
+    import json
+
+    path.write_text(
+        json.dumps(
+            {
+                "installed": {
+                    "client_id": client_id,
+                    "project_id": project_id,
+                    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                    "client_secret": "dummy-secret",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _write_minimal_config(path: Path) -> dict:
+    import json
+
+    data = {
+        "r2": {
+            "endpoint_url": "https://r2.example.com",
+            "access_key_id": "k",
+            "secret_access_key": "s",
+            "bucket": "b",
+        },
+        "youtube": {
+            "client_secrets_file": "client_secret.json",
+            "credentials_file": "youtube_credentials.json",
+        },
+        "amazon_photos": {
+            "access_token": "tok",
+            "upload_endpoint": "https://amazon.example.com",
+        },
+    }
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return data
+
+
+def test_inspect_client_secrets_and_credentials(tmp_path):
+    import json
+    import pytest
+    from youtube_uploader import inspect_client_secrets, inspect_credentials_file
+
+    sec = _write_client_secret(tmp_path / "client_secret_sub.json", "proj-sub", "cid-sub-123")
+    meta = inspect_client_secrets(sec)
+    assert meta["project_id"] == "proj-sub"
+    assert meta["client_id"] == "cid-sub-123"
+    assert meta["client_type"] == "installed"
+
+    with pytest.raises(FileNotFoundError):
+        inspect_client_secrets(tmp_path / "missing.json")
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(json.dumps({"unexpected": {}}), encoding="utf-8")
+    with pytest.raises(ValueError):
+        inspect_client_secrets(bad)
+
+    tok = tmp_path / "youtube_credentials_ch_c.json"
+    tok.write_text(json.dumps({"client_id": "cid-sub-123", "refresh_token": "rt-1"}), encoding="utf-8")
+    tmeta = inspect_credentials_file(tok)
+    assert tmeta["exists"] is True
+    assert tmeta["client_id"] == "cid-sub-123"
+    assert tmeta["has_refresh_token"] is True
+
+
+def test_add_separate_google_account_channel_persists_config_and_db(tmp_path, monkeypatch):
+    import json
+    from youtube_mirror import cmd_auth, discover_channel_names, suggest_next_channel_name
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    cfg_path = ws / "config.json"
+    cfg = _write_minimal_config(cfg_path)
+    _write_client_secret(ws / "client_secret.json", "proj-main", "cid-main")
+
+    # External client_secret downloaded outside the workspace (e.g. ~/Downloads)
+    ext_dir = tmp_path / "external_downloads"
+    ext_dir.mkdir()
+    ext_secret = _write_client_secret(ext_dir / "client_secret_other_gcp.json", "proj-other", "cid-other")
+
+    conn = init_mirror_db(ws / "yt_mirror.db")
+    assert suggest_next_channel_name(discover_channel_names(cfg, conn)) == "ch_c"
+
+    captured_kwargs = {}
+
+    def fake_get_creds(ch_cfg, interactive=True, force_reauth=False, open_browser=True, login_hint=None):
+        captured_kwargs["ch_cfg"] = dict(ch_cfg)
+        captured_kwargs["open_browser"] = open_browser
+        captured_kwargs["login_hint"] = login_hint
+        Path(ch_cfg["credentials_file"]).write_text(
+            json.dumps({"client_id": "cid-other", "refresh_token": "rt-other"}),
+            encoding="utf-8",
+        )
+        return MagicMock()
+
+    fake_info = {
+        "channel_id": "UC_SUB_999",
+        "title": "Sub Account Channel",
+        "custom_url": "@subchan",
+        "uploads_playlist_id": "UU_SUB_999",
+        "video_count": 42,
+    }
+
+    with patch("youtube_mirror._get_youtube_credentials", side_effect=fake_get_creds), \
+         patch("youtube_mirror.get_channel_info", return_value=fake_info):
+        res = cmd_auth(
+            cfg,
+            conn,
+            "ch_c",
+            explicit_client_secrets=str(ext_secret),
+            account_label="sub@gmail.com",
+            open_browser=False,
+            config_path=cfg_path,
+        )
+
+    assert res["saved"] is True
+    assert res["gcp_project_id"] == "proj-other"
+    assert captured_kwargs["open_browser"] is False
+    assert captured_kwargs["login_hint"] == "sub@gmail.com"
+
+    # External secret should have been copied into workspace as client_secret_ch_c.json
+    assert (ws / "client_secret_ch_c.json").is_file()
+
+    # config.json should have youtube_channels.ch_c persisted
+    saved_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    ch_entry = saved_cfg["youtube_channels"]["ch_c"]
+    assert ch_entry["client_secrets_file"] == "client_secret_ch_c.json"
+    assert ch_entry["credentials_file"] == "youtube_credentials_ch_c.json"
+    assert ch_entry["account_label"] == "sub@gmail.com"
+    assert ch_entry["enabled"] is True
+
+    # DB channels table should immediately record metadata
+    row = conn.execute("SELECT * FROM channels WHERE channel_name = 'ch_c'").fetchone()
+    assert row["channel_id"] == "UC_SUB_999"
+    assert row["account_label"] == "sub@gmail.com"
+    assert row["gcp_project_id"] == "proj-other"
+    conn.close()
+
+
+def test_duplicate_channel_id_guard_and_channel_lifecycle(tmp_path, monkeypatch, capsys):
+    import json
+    from yt_mirror.db import upsert_channel, upsert_video_master, upsert_channel_video
+    from youtube_mirror import (
+        cmd_auth,
+        cmd_channels,
+        cmd_remove_channel,
+        cmd_set_channel_enabled,
+        discover_channel_names,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    cfg_path = tmp_path / "config.json"
+    cfg = _write_minimal_config(cfg_path)
+    _write_client_secret(tmp_path / "client_secret.json", "proj-main", "cid-main")
+
+    conn = init_mirror_db(tmp_path / "yt_mirror.db")
+    upsert_channel(
+        conn,
+        "ch_a",
+        {"channel_id": "UC_MAIN", "title": "Main Channel", "uploads_playlist_id": "UU_MAIN", "video_count": 5},
+        account_label="main@gmail.com",
+        gcp_project_id="proj-main",
+    )
+
+    # Attempt to auth ch_c but accidentally picking Main Channel again -> must guard & back up token
+    def fake_get_creds(ch_cfg, **_kw):
+        Path(ch_cfg["credentials_file"]).write_text(
+            json.dumps({"client_id": "cid-main", "refresh_token": "rt-dup"}),
+            encoding="utf-8",
+        )
+        return MagicMock()
+
+    with patch("youtube_mirror._get_youtube_credentials", side_effect=fake_get_creds), \
+         patch("youtube_mirror.get_channel_info", return_value={"channel_id": "UC_MAIN", "title": "Main Channel", "video_count": 5}):
+        res = cmd_auth(cfg, conn, "ch_c", config_path=cfg_path)
+
+    assert res["saved"] is False
+    assert res["duplicate_of"] == "ch_a"
+    assert not (tmp_path / "youtube_credentials_ch_c.json").exists()
+    assert (tmp_path / "youtube_credentials_ch_c.json.duplicate.bak").is_file()
+    assert "ch_c" not in json.loads(cfg_path.read_text(encoding="utf-8")).get("youtube_channels", {})
+
+    # Now register a genuine distinct ch_c, then disable, inspect --channels, and remove with --purge-db
+    with patch("youtube_mirror._get_youtube_credentials", side_effect=fake_get_creds), \
+         patch("youtube_mirror.get_channel_info", return_value={"channel_id": "UC_SUB", "title": "Sub Channel", "video_count": 1}):
+        ok = cmd_auth(cfg, conn, "ch_c", account_label="sub@gmail.com", config_path=cfg_path)
+    assert ok["saved"] is True
+
+    upsert_video_master(conn, "sid_keep", "Keep Me", r2_key="takeout/keep.mp4")
+    upsert_channel_video(conn, "ch_c", "sid_keep", status="synced", youtube_video_id="yt_sub_1")
+
+    # Disable ch_c -> excluded from active discovery, still visible in include_disabled
+    cmd_set_channel_enabled(cfg_path, cfg, "ch_c", enabled=False)
+    assert "ch_c" not in discover_channel_names(cfg, conn, include_disabled=False)
+    assert "ch_c" in discover_channel_names(cfg, conn, include_disabled=True)
+
+    # --channels output shows disabled status and account label
+    with patch("youtube_mirror._get_youtube_credentials", return_value=MagicMock()), \
+         patch("youtube_mirror.get_channel_info", return_value={"channel_id": "UC_SUB", "title": "Sub Channel", "video_count": 1}):
+        cmd_channels(cfg, conn)
+    out = capsys.readouterr().out
+    assert "[ch_c] [DISABLED]" in out
+    assert "account=sub@gmail.com" in out
+
+    # Re-enable then remove with purge_db=True (must preserve videos_master)
+    cmd_set_channel_enabled(cfg_path, cfg, "ch_c", enabled=True)
+    assert "ch_c" in discover_channel_names(cfg, conn, include_disabled=False)
+
+    rem = cmd_remove_channel(cfg_path, cfg, conn, "ch_c", purge_db=True)
+    assert rem["removed_from_config"] is True
+    assert not (tmp_path / "youtube_credentials_ch_c.json").exists()
+    assert (tmp_path / "youtube_credentials_ch_c.json.removed.bak").is_file()
+    assert conn.execute("SELECT COUNT(*) FROM channels WHERE channel_name = 'ch_c'").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM videos_master WHERE sync_id = 'sid_keep'").fetchone()[0] == 1
+    conn.close()
+
+
+def test_legacy_channels_table_migration(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    raw = sqlite3.connect(str(db_path))
+    raw.execute(
+        """
+        CREATE TABLE channels (
+            channel_name TEXT PRIMARY KEY,
+            channel_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            custom_url TEXT,
+            uploads_playlist_id TEXT,
+            video_count INTEGER DEFAULT 0,
+            last_scanned_at TEXT NOT NULL
+        )
+        """
+    )
+    raw.execute(
+        "INSERT INTO channels VALUES ('ch_a', 'UC_A', 'Legacy A', '', 'UU_A', 10, '2026-01-01T00:00:00Z')"
+    )
+    raw.commit()
+    raw.close()
+
+    conn = init_mirror_db(db_path)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(channels)").fetchall()}
+    assert "account_label" in cols
+    assert "gcp_project_id" in cols
+    row = conn.execute("SELECT * FROM channels WHERE channel_name = 'ch_a'").fetchone()
+    assert row["title"] == "Legacy A"
+    conn.close()
+
+
+def test_bridge_youtube_channel_target_resolution():
+    from bridge import _resolve_bridge_youtube_targets
+
+    cfg = {
+        "youtube": {
+            "client_secrets_file": "client_secret.json",
+            "credentials_file": "youtube_credentials.json",
+        },
+        "youtube_channels": {
+            "ch_a": {
+                "client_secrets_file": "client_secret.json",
+                "credentials_file": "youtube_credentials.json",
+                "enabled": True,
+            },
+            "ch_c": {
+                "client_secrets_file": "client_secret_ch_c.json",
+                "credentials_file": "youtube_credentials_ch_c.json",
+                "enabled": True,
+            },
+            "ch_old": {
+                "client_secrets_file": "client_secret_old.json",
+                "credentials_file": "youtube_credentials_old.json",
+                "enabled": False,
+            },
+        },
+    }
+
+    single = _resolve_bridge_youtube_targets(cfg, "ch_c")
+    assert [n for n, _ in single] == ["ch_c"]
+    assert single[0][1]["client_secrets_file"] == "client_secret_ch_c.json"
+
+    multi = _resolve_bridge_youtube_targets(cfg, "ch_a, ch_c")
+    assert [n for n, _ in multi] == ["ch_a", "ch_c"]
+
+    all_enabled = _resolve_bridge_youtube_targets(cfg, "all")
+    assert [n for n, _ in all_enabled] == ["ch_a", "ch_c"]

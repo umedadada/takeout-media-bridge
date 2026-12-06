@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Iterator, List, Tuple
 
 from amazon_photos import upload_to_amazon_photos
-from config import load_config
+from config import load_config, resolve_youtube_channel_config
 from downloader import download_takeout
 from extractor import extract_archive
 from logging_config import setup_logging
@@ -33,6 +33,32 @@ from splitter import split_media
 from takeout_browser import iter_takeout_page_downloads
 from verifier import verify_upload_strict
 from youtube_uploader import upload_to_youtube
+
+
+def _resolve_bridge_youtube_targets(config: dict, channel_spec: str) -> List[Tuple[str, dict]]:
+    """Resolve ``--youtube-channel`` into a list of ``(channel_name, youtube_cfg)`` pairs."""
+    spec = (channel_spec or "").strip()
+    if not spec:
+        return [("default", config["youtube"])]
+    channels_cfg = config.get("youtube_channels") or {}
+    if spec.lower() == "all":
+        enabled_names = sorted(
+            name for name, entry in channels_cfg.items() if bool((entry or {}).get("enabled", True))
+        )
+        if not enabled_names:
+            return [("default", config["youtube"])]
+        return [(name, resolve_youtube_channel_config(config, name)) for name in enabled_names]
+
+    targets: List[Tuple[str, dict]] = []
+    for raw_name in spec.split(","):
+        ch_name = raw_name.strip()
+        if not ch_name:
+            continue
+        ch_cfg = resolve_youtube_channel_config(config, ch_name)
+        if not ch_cfg.get("enabled", True):
+            logging.warning("Channel '%s' is marked disabled in config.json, uploading because it was explicitly requested.", ch_name)
+        targets.append((ch_name, ch_cfg))
+    return targets
 
 
 def _collect_urls(args: argparse.Namespace) -> List[str]:
@@ -161,6 +187,11 @@ def main() -> None:
         "--skip-youtube",
         action="store_true",
         help="Skip YouTube video upload",
+    )
+    parser.add_argument(
+        "--youtube-channel",
+        default=None,
+        help="Target YouTube channel slot(s) from config youtube_channels: e.g. 'ch_c', 'ch_a,ch_c', or 'all'",
     )
     parser.add_argument(
         "--config",
@@ -393,6 +424,16 @@ def main() -> None:
         # 7. YouTube
         if args.skip_youtube:
             logging.info("--skip-youtube specified: Skipping YouTube upload.")
+        elif args.youtube_channel:
+            yt_targets = _resolve_bridge_youtube_targets(config, args.youtube_channel)
+            for ch_name, ch_cfg in yt_targets:
+                logging.info(
+                    "Uploading %d video(s) to YouTube channel '%s' (%s)",
+                    len(videos),
+                    ch_name,
+                    ch_cfg.get("credentials_file"),
+                )
+                upload_to_youtube(videos, ch_cfg)
         else:
             upload_to_youtube(videos, config["youtube"])
     finally:

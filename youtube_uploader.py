@@ -6,6 +6,7 @@ support, large-file resumable chunking, and retry on transient errors.
 """
 
 from datetime import datetime, timezone
+import json
 import logging
 from pathlib import Path
 import time
@@ -32,10 +33,72 @@ def _build_youtube_client(credentials: Credentials):
     return build("youtube", "v3", credentials=credentials, cache_discovery=False)
 
 
+def inspect_client_secrets(client_secrets_path: Union[str, Path]) -> Dict[str, str]:
+    """Validate and inspect a Google OAuth ``client_secret*.json`` file.
+
+    Returns a dict with ``project_id``, ``client_id``, and ``client_type``
+    (``installed`` or ``web``). Raises ``FileNotFoundError`` or ``ValueError``
+    with actionable guidance if the file is missing or malformed.
+    """
+    path = Path(client_secrets_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"OAuth client secrets file not found: {path}. "
+            "Download a Desktop App OAuth 2.0 Client JSON from Google Cloud Console "
+            "and pass it with --client-secrets <path>."
+        )
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Invalid JSON in client secrets file {path}: {exc}") from exc
+
+    if isinstance(data, dict) and isinstance(data.get("installed"), dict):
+        section = data["installed"]
+        client_type = "installed"
+    elif isinstance(data, dict) and isinstance(data.get("web"), dict):
+        section = data["web"]
+        client_type = "web"
+    else:
+        raise ValueError(
+            f"Unsupported client secrets format in {path}: expected top-level 'installed' "
+            "(Desktop app) or 'web' key."
+        )
+
+    client_id = str(section.get("client_id") or "")
+    if not client_id:
+        raise ValueError(f"Missing 'client_id' in client secrets file: {path}")
+
+    project_id = str(section.get("project_id") or path.resolve())
+    return {
+        "project_id": project_id,
+        "client_id": client_id,
+        "client_type": client_type,
+        "path": str(path),
+    }
+
+
+def inspect_credentials_file(cred_path: Union[str, Path]) -> Dict[str, object]:
+    """Read lightweight metadata (``client_id``, ``has_refresh_token``) from a token JSON."""
+    path = Path(cred_path).expanduser()
+    if not path.is_file():
+        return {"exists": False, "client_id": "", "has_refresh_token": False}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {
+            "exists": True,
+            "client_id": str(data.get("client_id") or ""),
+            "has_refresh_token": bool(data.get("refresh_token")),
+        }
+    except Exception:
+        return {"exists": True, "client_id": "", "has_refresh_token": False}
+
+
 def _get_youtube_credentials(
     youtube_cfg: dict,
     interactive: bool = True,
     force_reauth: bool = False,
+    open_browser: bool = True,
+    login_hint: Optional[str] = None,
 ) -> Credentials:
     """Load, refresh, or obtain OAuth2 credentials from *youtube_cfg*.
 
@@ -48,7 +111,14 @@ def _get_youtube_credentials(
         (prevents headless cron jobs from hanging indefinitely).
     force_reauth:
         If True, ignores any existing token and runs a fresh OAuth flow so the
-        user can explicitly select a brand account / channel.
+        user can explicitly select a Google account / brand account / channel.
+    open_browser:
+        If False, prints the authorization URL instead of opening the default
+        browser (useful when authenticating a different Google account in an
+        incognito window or separate Chrome profile).
+    login_hint:
+        Optional Google account email passed as OAuth ``login_hint`` to pre-select
+        the intended Google account.
     """
     creds = None
     cred_path = Path(youtube_cfg.get("credentials_file", "youtube_credentials.json"))
@@ -76,11 +146,24 @@ def _get_youtube_credentials(
                     f"Valid YouTube credentials not available at {cred_path} "
                     "and interactive OAuth is disabled."
                 )
+            client_secrets_file = youtube_cfg.get("client_secrets_file", "client_secret.json")
+            inspect_client_secrets(client_secrets_file)
+
             scopes = [YOUTUBE_UPLOAD_SCOPE]
             flow = InstalledAppFlow.from_client_secrets_file(
-                youtube_cfg["client_secrets_file"], scopes
+                str(Path(client_secrets_file).expanduser()), scopes
             )
-            creds = flow.run_local_server(port=0, prompt="select_account consent")
+            server_kwargs = {
+                "port": 0,
+                "open_browser": open_browser,
+                "prompt": "select_account consent",
+                "authorization_prompt_message": (
+                    "以下のURLを認証したいGoogleアカウントのブラウザ（またはシークレットウィンドウ）で開いてください:\n{url}\n"
+                ),
+            }
+            if login_hint:
+                server_kwargs["login_hint"] = login_hint
+            creds = flow.run_local_server(**server_kwargs)
             cred_path.parent.mkdir(parents=True, exist_ok=True)
             cred_path.write_text(creds.to_json())
             logging.info("Saved new YouTube credentials to %s", cred_path)

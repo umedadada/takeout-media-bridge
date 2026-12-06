@@ -19,8 +19,9 @@ except Exception:
 
 from yt_mirror.db import DEFAULT_DB_PATH, get_mirror_summary, init_mirror_db
 
-WORKSPACE_DIR = Path("/Users/umeda.yoshinao/orca/workspaces/takeout-media-bridge/goldeye")
-PYTHON_BIN = WORKSPACE_DIR / ".venv/bin/python"
+WORKSPACE_DIR = Path(__file__).resolve().parent
+_VENV_PYTHON = WORKSPACE_DIR / ".venv/bin/python"
+PYTHON_BIN = _VENV_PYTHON if _VENV_PYTHON.is_file() else Path(sys.executable)
 
 
 def _send_discord(title: str, description: str, color: int, summary: dict) -> None:

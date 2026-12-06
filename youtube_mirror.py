@@ -2,13 +2,18 @@
 """N-channel YouTube backup & playlist mirroring CLI (Phase 1 - Phase 5).
 
 Supports any number of YouTube channels across the same Google account (brand accounts)
-and/or separate Google accounts (e.g. ch_a, ch_b, ch_c, ...).
+and/or separate Google accounts (e.g. ch_a, ch_b, ch_c, ...), including separate GCP
+OAuth projects for independent daily upload quotas.
 
 Commands:
-  # Phase 1: Authenticate any channel (same or different Google account)
+  # Phase 1: Add / authenticate a channel (same or different Google account)
+  .venv/bin/python youtube_mirror.py --add-channel ch_c --account sub@gmail.com --no-browser
+  .venv/bin/python youtube_mirror.py --add-channel ch_c --client-secrets ~/Downloads/client_secret_sub.json --account sub@gmail.com --scan-after-auth
   .venv/bin/python youtube_mirror.py --auth ch_b
-  .venv/bin/python youtube_mirror.py --auth ch_c --client-secrets client_secret_ch_c.json
   .venv/bin/python youtube_mirror.py --channels
+  .venv/bin/python youtube_mirror.py --disable-channel ch_c
+  .venv/bin/python youtube_mirror.py --enable-channel ch_c
+  .venv/bin/python youtube_mirror.py --remove-channel ch_c --purge-db
 
   # Phase 1: Scan videos & playlists from all configured channels into data/yt_mirror.db
   .venv/bin/python youtube_mirror.py --scan
@@ -34,13 +39,35 @@ import argparse
 import json
 import logging
 from pathlib import Path
+import shutil
 import sqlite3
-from typing import Dict, List, Optional, Tuple
+import string
+import sys
+from typing import Any, Dict, List, Optional, Tuple
 
-from config import load_config
-from youtube_uploader import _build_youtube_client, _get_youtube_credentials, get_channel_info
+from config import (
+    load_config,
+    remove_youtube_channel_config,
+    resolve_youtube_channel_config,
+    save_youtube_channel_config,
+    validate_channel_name,
+)
+from youtube_uploader import (
+    _build_youtube_client,
+    _get_youtube_credentials,
+    get_channel_info,
+    inspect_client_secrets,
+    inspect_credentials_file,
+)
 from yt_mirror.api import fetch_all_channel_videos, fetch_all_playlists_and_items, fetch_channel_profile
-from yt_mirror.db import DEFAULT_DB_PATH, get_mirror_summary, init_mirror_db, list_registered_channels
+from yt_mirror.db import (
+    DEFAULT_DB_PATH,
+    delete_channel,
+    get_mirror_summary,
+    init_mirror_db,
+    list_registered_channels,
+    upsert_channel,
+)
 from yt_mirror.matcher import reconcile_channel_scan
 from yt_mirror.syncer import import_local_originals, ingest_new_videos, sync_channels
 
@@ -51,17 +78,43 @@ logging.basicConfig(
 logger = logging.getLogger("youtube_mirror")
 
 
-def discover_channel_names(cfg: dict, conn: Optional[sqlite3.Connection] = None) -> List[str]:
+def suggest_next_channel_name(existing_names: List[str]) -> str:
+    """Return the next unused default channel slot name (ch_a, ch_b, ch_c, ...)."""
+    used = set(existing_names)
+    for letter in string.ascii_lowercase:
+        candidate = f"ch_{letter}"
+        if candidate not in used:
+            return candidate
+    idx = 27
+    while f"ch_{idx}" in used:
+        idx += 1
+    return f"ch_{idx}"
+
+
+def discover_channel_names(
+    cfg: dict,
+    conn: Optional[sqlite3.Connection] = None,
+    include_disabled: bool = False,
+    base_dir: Optional[Path] = None,
+) -> List[str]:
     """Discover all configured/registered channel names (ch_a, ch_b, ch_c, ...)."""
     names = {"ch_a", "ch_b"}
-    names.update((cfg.get("youtube_channels") or {}).keys())
+    channels_cfg = cfg.get("youtube_channels") or {}
+    names.update(channels_cfg.keys())
     if conn is not None:
         names.update(list_registered_channels(conn))
     # Also detect youtube_credentials_<name>.json files in workspace
-    for p in Path(".").glob("youtube_credentials_*.json"):
+    search_root = Path(base_dir) if base_dir is not None else Path(".")
+    for p in search_root.glob("youtube_credentials_*.json"):
         suffix = p.stem[len("youtube_credentials_") :]
-        if suffix:
+        if suffix and not suffix.endswith(".bak"):
             names.add(suffix)
+    if not include_disabled:
+        names = {
+            n
+            for n in names
+            if bool((channels_cfg.get(n) or {}).get("enabled", True))
+        }
     return sorted(names)
 
 
@@ -69,59 +122,72 @@ def get_channel_auth_config(
     cfg: dict,
     channel_name: str,
     explicit_client_secrets: Optional[str] = None,
+    base_dir: Optional[Path] = None,
 ) -> dict:
-    """Resolve client_secrets_file and credentials_file for any channel_name."""
-    yt_cfg = cfg.get("youtube", {})
-    channels_cfg = cfg.get("youtube_channels", {})
-    ch_cfg = channels_cfg.get(channel_name, {})
-
-    default_client = yt_cfg.get("client_secrets_file", "client_secret.json")
-    # Auto-detect per-channel client_secret_<name>.json if present
-    per_ch_secret = Path(f"client_secret_{channel_name}.json")
-    if explicit_client_secrets:
-        client_secrets = explicit_client_secrets
-    elif ch_cfg.get("client_secrets_file"):
-        client_secrets = ch_cfg["client_secrets_file"]
-    elif per_ch_secret.is_file():
-        client_secrets = str(per_ch_secret)
-    else:
-        client_secrets = default_client
-
-    default_cred = (
-        yt_cfg.get("credentials_file", "youtube_credentials.json")
-        if channel_name == "ch_a"
-        else f"youtube_credentials_{channel_name}.json"
+    """Resolve client_secrets_file, credentials_file, account_label, and enabled for *channel_name*."""
+    return resolve_youtube_channel_config(
+        cfg,
+        channel_name,
+        explicit_client_secrets=explicit_client_secrets,
+        base_dir=base_dir,
     )
-    return {
-        "client_secrets_file": client_secrets,
-        "credentials_file": ch_cfg.get("credentials_file", default_cred),
-    }
 
 
 def _extract_project_id(client_secrets_path: str) -> str:
     try:
-        data = json.loads(Path(client_secrets_path).read_text(encoding="utf-8"))
-        section = data.get("installed") or data.get("web") or {}
-        return str(section.get("project_id") or Path(client_secrets_path).resolve())
+        return inspect_client_secrets(client_secrets_path)["project_id"]
     except Exception:
-        return str(client_secrets_path)
+        try:
+            data = json.loads(Path(client_secrets_path).read_text(encoding="utf-8"))
+            section = data.get("installed") or data.get("web") or {}
+            return str(section.get("project_id") or Path(client_secrets_path).resolve())
+        except Exception:
+            return str(client_secrets_path)
+
+
+def _prepare_client_secrets_file(
+    channel_name: str,
+    explicit_client_secrets: str,
+    copy_to_workspace: bool = True,
+    workspace_dir: Optional[Path] = None,
+) -> str:
+    """Validate *explicit_client_secrets* and optionally copy external JSON into workspace."""
+    info = inspect_client_secrets(explicit_client_secrets)
+    src = Path(info["path"]).resolve()
+    root = (Path(workspace_dir) if workspace_dir is not None else Path(".")).resolve()
+
+    if not copy_to_workspace:
+        return str(src)
+
+    # Keep relative path if already inside workspace
+    try:
+        rel = src.relative_to(root)
+        return str(rel)
+    except ValueError:
+        pass
+
+    dest = root / f"client_secret_{channel_name}.json"
+    shutil.copy2(src, dest)
+    logger.info("Copied client secrets from %s to %s", src, dest)
+    return str(dest if workspace_dir is not None else dest.name)
 
 
 def load_available_credentials(
     cfg: dict,
     conn: sqlite3.Connection,
     interactive: bool = False,
+    base_dir: Optional[Path] = None,
 ) -> Tuple[Dict[str, object], Dict[str, str]]:
-    """Return (channel_name -> Credentials, channel_name -> gcp_project_key)."""
+    """Return (channel_name -> Credentials, channel_name -> gcp_project_key) for enabled channels."""
     creds_map: Dict[str, object] = {}
     project_map: Dict[str, str] = {}
-    for ch in discover_channel_names(cfg, conn):
-        ch_cfg = get_channel_auth_config(cfg, ch)
+    for ch in discover_channel_names(cfg, conn, include_disabled=False, base_dir=base_dir):
+        ch_cfg = get_channel_auth_config(cfg, ch, base_dir=base_dir)
         cred_path = Path(ch_cfg["credentials_file"])
         if cred_path.is_file() or interactive:
             try:
                 creds_map[ch] = _get_youtube_credentials(ch_cfg, interactive=interactive)
-                project_map[ch] = _extract_project_id(ch_cfg["client_secrets_file"])
+                project_map[ch] = _extract_project_id(str(ch_cfg["client_secrets_file"]))
             except Exception as exc:
                 logger.warning("Could not load credentials for %s (%s): %s", ch, cred_path, exc)
     return creds_map, project_map
@@ -132,76 +198,294 @@ def cmd_auth(
     conn: sqlite3.Connection,
     channel_name: str,
     explicit_client_secrets: Optional[str] = None,
-) -> None:
-    """Run interactive OAuth login for *channel_name* (same or separate Google account)."""
-    ch_cfg = get_channel_auth_config(cfg, channel_name, explicit_client_secrets=explicit_client_secrets)
-    print(f"🔐 Starting OAuth login for '{channel_name}'")
-    print(f"   Client Secrets : {ch_cfg['client_secrets_file']}")
-    print(f"   Token Output   : {ch_cfg['credentials_file']}")
-    print("   ブラウザが開いたら、対象の Google アカウントおよび YouTube チャンネルを選択してください。")
-    print("   ※ 別 Google アカウントで『アクセスをブロック(403)』が出る場合は、")
-    print("     GCP Console の「OAuth 同意画面 → テストユーザー」にそのメールを追加するか、")
-    print("     別 GCP プロジェクトの client_secret を `--client-secrets` で指定してください。")
+    account_label: Optional[str] = None,
+    login_hint: Optional[str] = None,
+    open_browser: bool = True,
+    copy_client_secrets: bool = True,
+    config_path: Optional[Path] = None,
+    save_config: bool = True,
+    allow_duplicate_channel: bool = False,
+    workspace_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Run interactive OAuth login for *channel_name* (same or separate Google account).
 
-    creds = _get_youtube_credentials(ch_cfg, interactive=True, force_reauth=True)
-    info = get_channel_info(creds)
+    Validates the client secrets file, runs OAuth with account/channel selection,
+    checks for duplicate ``channel_id`` collisions, persists the channel entry to
+    ``config.json`` (under ``youtube_channels``), and registers it in ``yt_mirror.db``.
+    """
+    channel_name = validate_channel_name(channel_name)
+
+    resolved_explicit_secret: Optional[str] = None
+    if explicit_client_secrets:
+        resolved_explicit_secret = _prepare_client_secrets_file(
+            channel_name,
+            explicit_client_secrets,
+            copy_to_workspace=copy_client_secrets,
+            workspace_dir=workspace_dir,
+        )
+
+    ch_cfg = get_channel_auth_config(
+        cfg,
+        channel_name,
+        explicit_client_secrets=resolved_explicit_secret,
+        base_dir=workspace_dir,
+    )
+    secret_info = inspect_client_secrets(str(ch_cfg["client_secrets_file"]))
+    resolved_account = account_label if account_label is not None else str(ch_cfg.get("account_label") or "")
+    effective_login_hint = login_hint
+    if not effective_login_hint and "@" in resolved_account:
+        effective_login_hint = resolved_account
+
+    print(f"🔐 Starting OAuth login for '{channel_name}'")
+    print(f"   Client Secrets : {ch_cfg['client_secrets_file']} (GCP project: {secret_info['project_id']})")
+    print(f"   Token Output   : {ch_cfg['credentials_file']}")
+    if resolved_account:
+        print(f"   Account Label  : {resolved_account}")
+    if not open_browser:
+        print("   Browser Mode   : --no-browser (表示されるURLを別Googleアカウントのブラウザ/シークレットウィンドウで開いてください)")
+    print("   ブラウザが開いたら、対象の Google アカウントおよび YouTube チャンネルを選択してください。")
+    print("   ※ 別 Google アカウントで『アクセスをブロック(403 / access_denied)』が出る場合は、")
+    print("     (A) 既存 GCP Console の「OAuth 同意画面 → テストユーザー」にそのメールを追加するか、")
+    print("     (B) 別 Google アカウントの GCP プロジェクトで Desktop 用 OAuth クライアント JSON を作成し、")
+    print("         `--client-secrets <path>` で指定してください（日次クォータも別枠になります）。")
+
+    try:
+        creds = _get_youtube_credentials(
+            ch_cfg,
+            interactive=True,
+            force_reauth=True,
+            open_browser=open_browser,
+            login_hint=effective_login_hint,
+        )
+        info = get_channel_info(creds)
+    except Exception as exc:
+        err = str(exc)
+        if "access_denied" in err or "403" in err:
+            print(
+                "\n❌ OAuth アクセスが拒否されました (403 / access_denied)。\n"
+                "   別 Google アカウントを使う場合は以下のどちらかを実施してください:\n"
+                "   1) 現在の GCP プロジェクトの『Google Auth Platform → 対象(テストユーザー)』に対象メールアドレスを追加\n"
+                "   2) 別 Google アカウント側で GCP プロジェクトを作成し、YouTube Data API v3 を有効化 → "
+                "デスクトップアプリ用 OAuth クライアント JSON をダウンロードし、`--client-secrets` で指定\n"
+            )
+        elif "No YouTube channel found" in err:
+            print(
+                "\n❌ この Google アカウントにはまだ YouTube チャンネルが作成されていません。\n"
+                "   YouTube (https://www.youtube.com/) に該当アカウントでログインしてチャンネルを作成してから再実行してください。\n"
+            )
+        raise
+
     print(f"✅ Authenticated '{channel_name}':")
     print(f"   Title      : {info['title']}")
     print(f"   Channel ID : {info['channel_id']}")
     print(f"   Videos     : {info['video_count']}")
+    print(f"   GCP Proj   : {secret_info['project_id']}")
 
-    # Warn if same channel_id as any other registered channel
+    # Warn/guard if same channel_id as any other registered channel
     cur = conn.cursor()
     cur.execute(
         "SELECT channel_name, title FROM channels WHERE channel_id = ? AND channel_name != ?",
         (info["channel_id"], channel_name),
     )
     dup = cur.fetchone()
-    if dup:
+    if dup and not allow_duplicate_channel:
+        cred_path = Path(str(ch_cfg["credentials_file"]))
+        backup_path = cred_path.with_suffix(cred_path.suffix + ".duplicate.bak")
+        if cred_path.is_file():
+            cred_path.replace(backup_path)
         print(
             f"⚠️  WARNING: '{channel_name}' has the SAME channel_id ({info['channel_id']}) as '{dup['channel_name']}' ('{dup['title']}').\n"
-            f"    別チャンネルを選択して再度 `--auth {channel_name}` を実行してください。"
+            f"    誤登録を防ぐため、config.json / DB への登録をスキップしました（トークンは {backup_path.name} に退避）。\n"
+            f"    別の Google アカウント / YouTube チャンネルを選択して再度 `--add-channel {channel_name} --no-browser` を実行してください。\n"
+            f"    （意図的に重複登録する場合は `--allow-duplicate-channel` を指定してください）"
         )
+        return {
+            "channel_name": channel_name,
+            "channel_id": info["channel_id"],
+            "title": info["title"],
+            "gcp_project_id": secret_info["project_id"],
+            "account_label": resolved_account,
+            "credentials_file": str(ch_cfg["credentials_file"]),
+            "client_secrets_file": str(ch_cfg["client_secrets_file"]),
+            "saved": False,
+            "duplicate_of": dup["channel_name"],
+        }
+
+    # Register channel immediately in DB and persist to config.json
+    upsert_channel(
+        conn,
+        channel_name,
+        info,
+        account_label=resolved_account,
+        gcp_project_id=secret_info["project_id"],
+    )
+
+    if save_config and config_path is not None and Path(config_path).is_file():
+        updated_cfg = save_youtube_channel_config(
+            Path(config_path),
+            channel_name,
+            credentials_file=str(ch_cfg["credentials_file"]),
+            client_secrets_file=str(ch_cfg["client_secrets_file"]),
+            account_label=resolved_account or None,
+            enabled=True,
+        )
+        cfg["youtube_channels"] = updated_cfg.get("youtube_channels", {})
+        print(f"💾 Saved '{channel_name}' to {config_path} (youtube_channels.{channel_name})")
+
+    return {
+        "channel_name": channel_name,
+        "channel_id": info["channel_id"],
+        "title": info["title"],
+        "gcp_project_id": secret_info["project_id"],
+        "account_label": resolved_account,
+        "credentials_file": str(ch_cfg["credentials_file"]),
+        "client_secrets_file": str(ch_cfg["client_secrets_file"]),
+        "saved": True,
+        "duplicate_of": None,
+    }
 
 
-def cmd_channels(cfg: dict, conn: sqlite3.Connection) -> None:
-    """Display connection status and channel details for all discovered channels."""
-    names = discover_channel_names(cfg, conn)
-    print("=" * 72)
+def cmd_channels(cfg: dict, conn: sqlite3.Connection, base_dir: Optional[Path] = None) -> None:
+    """Display connection status, Google account label, and GCP quota groups for all channels."""
+    names = discover_channel_names(cfg, conn, include_disabled=True, base_dir=base_dir)
+    cur = conn.cursor()
+    db_meta = {
+        r["channel_name"]: dict(r)
+        for r in cur.execute("SELECT * FROM channels").fetchall()
+    }
+
+    print("=" * 80)
     print(f"📺 YouTube Multi-Channel Auth Status ({len(names)} slots)")
-    print("=" * 72)
+    print("=" * 80)
+    quota_groups: Dict[str, List[str]] = {}
     for ch in names:
-        ch_cfg = get_channel_auth_config(cfg, ch)
-        cred_path = Path(ch_cfg["credentials_file"])
-        proj = _extract_project_id(ch_cfg["client_secrets_file"])
+        ch_cfg = get_channel_auth_config(cfg, ch, base_dir=base_dir)
+        cred_path = Path(str(ch_cfg["credentials_file"]))
+        secret_path = str(ch_cfg["client_secrets_file"])
+        proj = _extract_project_id(secret_path)
+        enabled = bool(ch_cfg.get("enabled", True))
+        label = str(ch_cfg.get("account_label") or db_meta.get(ch, {}).get("account_label") or "")
+        label_str = f", account={label}" if label else ""
+        status_tag = "" if enabled else " [DISABLED]"
+
         if not cred_path.is_file():
-            print(f"  [{ch}] ❌ Not configured ({cred_path} missing) -> Run: youtube_mirror.py --auth {ch}")
+            print(
+                f"  [{ch}]{status_tag} ❌ Not configured ({cred_path} missing{label_str}) "
+                f"-> Run: youtube_mirror.py --add-channel {ch}"
+            )
             continue
+
+        # Check client_id mismatch between credentials_file and client_secrets_file
+        mismatch_warn = ""
+        try:
+            sec_meta = inspect_client_secrets(secret_path)
+            tok_meta = inspect_credentials_file(cred_path)
+            if tok_meta["client_id"] and sec_meta["client_id"] and tok_meta["client_id"] != sec_meta["client_id"]:
+                mismatch_warn = " ⚠️ client_secret不一致!"
+        except Exception:
+            pass
+
         try:
             creds = _get_youtube_credentials(ch_cfg, interactive=False)
             info = get_channel_info(creds)
+            if enabled:
+                quota_groups.setdefault(proj, []).append(ch)
             print(
-                f"  [{ch}] ✅ {info['title']} (id={info['channel_id']}, "
-                f"cred={cred_path.name}, gcp={proj})"
+                f"  [{ch}]{status_tag} ✅ {info['title']} (id={info['channel_id']}, "
+                f"cred={cred_path.name}, gcp={proj}{label_str}){mismatch_warn}"
             )
         except Exception as exc:
-            print(f"  [{ch}] ⚠️  Auth error ({cred_path}): {exc}")
-    print("=" * 72)
+            print(f"  [{ch}]{status_tag} ⚠️  Auth error ({cred_path}{label_str}): {exc}{mismatch_warn}")
+
+    if quota_groups:
+        print("-" * 80)
+        print("⚡ GCP Project Quota Groups (別GCPプロジェクトは日次アップロード上限が独立枠):")
+        for proj, ch_list in sorted(quota_groups.items()):
+            print(f"  • {proj}: {', '.join(ch_list)}")
+    print("=" * 80)
+
+
+def cmd_set_channel_enabled(
+    config_path: Path,
+    cfg: dict,
+    channel_name: str,
+    enabled: bool,
+) -> dict:
+    """Enable or disable a channel slot in *config_path*."""
+    channel_name = validate_channel_name(channel_name)
+    ch_cfg = get_channel_auth_config(cfg, channel_name)
+    updated = save_youtube_channel_config(
+        config_path,
+        channel_name,
+        credentials_file=str(ch_cfg["credentials_file"]),
+        client_secrets_file=str(ch_cfg["client_secrets_file"]),
+        account_label=str(ch_cfg.get("account_label") or "") or None,
+        enabled=enabled,
+    )
+    cfg["youtube_channels"] = updated.get("youtube_channels", {})
+    state = "ENABLED" if enabled else "DISABLED"
+    print(f"✅ Channel '{channel_name}' is now {state} in {config_path}")
+    return updated
+
+
+def cmd_remove_channel(
+    config_path: Path,
+    cfg: dict,
+    conn: sqlite3.Connection,
+    channel_name: str,
+    purge_db: bool = False,
+) -> Dict[str, Any]:
+    """Safely remove a channel slot from config.json, back up its token, and optionally purge DB rows."""
+    channel_name = validate_channel_name(channel_name)
+    ch_cfg = get_channel_auth_config(cfg, channel_name)
+    removed_from_cfg = False
+    if Path(config_path).is_file():
+        removed_from_cfg = remove_youtube_channel_config(Path(config_path), channel_name)
+
+    backed_up_cred: Optional[str] = None
+    cred_path = Path(str(ch_cfg["credentials_file"]))
+    default_primary_cred = Path(str((cfg.get("youtube") or {}).get("credentials_file", "youtube_credentials.json")))
+    if cred_path.is_file() and cred_path.resolve() != default_primary_cred.resolve():
+        bak = cred_path.with_suffix(cred_path.suffix + ".removed.bak")
+        cred_path.replace(bak)
+        backed_up_cred = str(bak)
+
+    db_deleted: Dict[str, int] = {}
+    if purge_db:
+        db_deleted = delete_channel(conn, channel_name)
+
+    print(f"🗑️  Removed channel '{channel_name}':")
+    print(f"   config.json removed : {removed_from_cfg}")
+    print(f"   token backed up to  : {backed_up_cred or '(unchanged)'}")
+    print(f"   DB rows purged      : {db_deleted if purge_db else 'skipped (pass --purge-db to delete DB rows)'}")
+    return {
+        "channel_name": channel_name,
+        "removed_from_config": removed_from_cfg,
+        "backed_up_credentials": backed_up_cred,
+        "db_deleted": db_deleted,
+    }
 
 
 def cmd_scan(cfg: dict, conn: sqlite3.Connection, only: Optional[str] = None) -> None:
     """Phase 1: Scan channel(s) videos and playlists into yt_mirror.db."""
-    all_names = discover_channel_names(cfg, conn)
+    all_names = discover_channel_names(cfg, conn, include_disabled=False)
     targets = [t.strip() for t in only.split(",") if t.strip()] if only else all_names
+    active_ready = [
+        c
+        for c in all_names
+        if Path(str(get_channel_auth_config(cfg, c)["credentials_file"])).is_file()
+    ]
     for ch in targets:
         ch_cfg = get_channel_auth_config(cfg, ch)
-        cred_path = Path(ch_cfg["credentials_file"])
+        cred_path = Path(str(ch_cfg["credentials_file"]))
         if not cred_path.is_file():
-            logger.warning("Skipping scan for %s: %s not found. Run --auth %s first.", ch, cred_path, ch)
+            logger.warning("Skipping scan for %s: %s not found. Run --add-channel %s first.", ch, cred_path, ch)
             continue
         creds = _get_youtube_credentials(ch_cfg, interactive=False)
         youtube = _build_youtube_client(creds)
         profile = fetch_channel_profile(youtube)
+        profile["account_label"] = str(ch_cfg.get("account_label") or "")
+        profile["gcp_project_id"] = _extract_project_id(str(ch_cfg["client_secrets_file"]))
         logger.info("Scanning %s: '%s' (%s)...", ch, profile["title"], profile["channel_id"])
         videos = fetch_all_channel_videos(youtube, profile["uploads_playlist_id"])
         playlists = fetch_all_playlists_and_items(youtube)
@@ -211,7 +495,7 @@ def cmd_scan(cfg: dict, conn: sqlite3.Connection, only: Optional[str] = None) ->
             profile,
             videos,
             playlists,
-            all_channel_names=[c for c in all_names if Path(get_channel_auth_config(cfg, c)["credentials_file"]).is_file()],
+            all_channel_names=active_ready,
         )
         logger.info("Scan finished for %s: %s", ch, res)
 
@@ -228,8 +512,14 @@ def format_report_markdown(conn: sqlite3.Connection) -> str:
     ]
     if s["channels"]:
         for ch in s["channels"]:
+            extras = []
+            if ch.get("account_label"):
+                extras.append(f"Account: `{ch['account_label']}`")
+            if ch.get("gcp_project_id"):
+                extras.append(f"GCP: `{ch['gcp_project_id']}`")
+            extra_str = (" / " + " / ".join(extras)) if extras else ""
             lines.append(
-                f"- **{ch['channel_name']}**: `{ch['title']}` (ID: `{ch['channel_id']}` / 最終スキャン: `{ch['last_scanned_at']}`)"
+                f"- **{ch['channel_name']}**: `{ch['title']}` (ID: `{ch['channel_id']}`{extra_str} / 最終スキャン: `{ch['last_scanned_at']}`)"
             )
     else:
         lines.append("- （未スキャン）")
@@ -295,12 +585,18 @@ def format_report_markdown(conn: sqlite3.Connection) -> str:
 def print_status(conn: sqlite3.Connection) -> None:
     s = get_mirror_summary(conn)
     p = s["playlists"]
-    print("=" * 76)
+    print("=" * 80)
     print("🪞 YouTube Multi-Channel Mirror & Playlist Backup Status")
-    print("=" * 76)
+    print("=" * 80)
     for ch in s["channels"]:
-        print(f"  📺 {ch['channel_name']}: {ch['title']} ({ch['channel_id']})")
-    print("-" * 76)
+        meta = []
+        if ch.get("account_label"):
+            meta.append(f"account={ch['account_label']}")
+        if ch.get("gcp_project_id"):
+            meta.append(f"gcp={ch['gcp_project_id']}")
+        meta_str = f" [{', '.join(meta)}]" if meta else ""
+        print(f"  📺 {ch['channel_name']}: {ch['title']} ({ch['channel_id']}){meta_str}")
+    print("-" * 80)
     print(
         f"  🎬 Master Videos (Union) : {s['total_master']:,}  "
         f"(All synced: {s['all_synced']:,} | R2 original: {s['with_r2_original']:,} | Rescue: {s['without_r2_original']:,})"
@@ -310,13 +606,13 @@ def print_status(conn: sqlite3.Connection) -> None:
         f"  📂 Playlists (Union)     : {p['total_playlists']:,}  "
         f"(All present: {p['all_playlists']:,} | Total items: {p['total_entries']:,})"
     )
-    print("-" * 76)
+    print("-" * 80)
     for ch_name, st in s["per_channel"].items():
         print(
             f"  • [{ch_name}] Videos: synced={st['synced']:,} | ready={st['ready']:,} | rescue={st['needs_rescue']:,} | fail={st['failed']:,} "
             f"|| Playlists: {st['playlists_present']}/{p['total_playlists']} (missing items: {st['playlist_items_missing']:,})"
         )
-    print("=" * 76)
+    print("=" * 80)
 
 
 def main() -> None:
@@ -324,10 +620,54 @@ def main() -> None:
     parser.add_argument("--config", default="config.json", help="Path to config.json")
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to SQLite mirror DB")
 
-    # Actions
+    # Channel management / OAuth actions
+    parser.add_argument(
+        "--add-channel",
+        nargs="?",
+        const="AUTO",
+        default=None,
+        metavar="NAME",
+        help="Add & authenticate a new channel (same or different Google account). Omit NAME to auto-assign next slot (e.g. ch_c).",
+    )
     parser.add_argument("--auth", help="Run OAuth flow for any channel name (e.g. ch_a, ch_b, ch_c)")
-    parser.add_argument("--client-secrets", help="Optional custom client_secrets.json path for --auth")
-    parser.add_argument("--channels", action="store_true", help="Show authenticated channel status")
+    parser.add_argument("--client-secrets", help="Optional custom client_secret*.json path for --add-channel / --auth")
+    parser.add_argument(
+        "--no-copy-client-secrets",
+        action="store_true",
+        help="Reference --client-secrets path in place instead of copying external JSON into workspace",
+    )
+    parser.add_argument(
+        "--account",
+        help="Google account email or label for this channel (e.g. sub@gmail.com); emails are also used as OAuth login_hint",
+    )
+    parser.add_argument("--login-hint", help="Explicit Google email hint for OAuth account picker")
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not auto-open default browser; print OAuth URL to open in another Google account profile / incognito window",
+    )
+    parser.add_argument(
+        "--scan-after-auth",
+        action="store_true",
+        help="Immediately scan the newly authenticated channel into yt_mirror.db",
+    )
+    parser.add_argument(
+        "--no-save-config",
+        action="store_true",
+        help="Do not update youtube_channels in config.json after authentication",
+    )
+    parser.add_argument(
+        "--allow-duplicate-channel",
+        action="store_true",
+        help="Allow registering a channel_id that already exists under another slot name",
+    )
+    parser.add_argument("--channels", action="store_true", help="Show authenticated channel status & GCP quota groups")
+    parser.add_argument("--enable-channel", metavar="NAME", help="Enable a previously disabled channel in config.json")
+    parser.add_argument("--disable-channel", metavar="NAME", help="Temporarily disable a channel in config.json")
+    parser.add_argument("--remove-channel", metavar="NAME", help="Remove a channel slot from config.json and back up its token")
+    parser.add_argument("--purge-db", action="store_true", help="With --remove-channel, also delete per-channel rows from yt_mirror.db")
+
+    # Sync / Mirror actions
     parser.add_argument("--scan", action="store_true", help="Phase 1: Scan channels videos & playlists")
     parser.add_argument("--only", help="Restrict --scan to comma-separated channel name(s), e.g. ch_c")
     parser.add_argument("--status", action="store_true", help="Phase 2: Display mirror summary status")
@@ -346,12 +686,48 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true", help="Preview actions without mutating R2 or YouTube")
     args = parser.parse_args()
 
-    cfg = load_config(Path(args.config))
+    config_path = Path(args.config)
+    cfg = load_config(config_path)
     conn = init_mirror_db(Path(args.db))
 
     try:
-        if args.auth:
-            cmd_auth(cfg, conn, args.auth, explicit_client_secrets=args.client_secrets)
+        auth_target = args.add_channel or args.auth
+        if auth_target:
+            if auth_target == "AUTO":
+                existing = discover_channel_names(cfg, conn, include_disabled=True)
+                auth_target = suggest_next_channel_name(existing)
+                print(f"✨ Auto-selected channel slot name: {auth_target}")
+
+            res = cmd_auth(
+                cfg,
+                conn,
+                auth_target,
+                explicit_client_secrets=args.client_secrets,
+                account_label=args.account,
+                login_hint=args.login_hint,
+                open_browser=not args.no_browser,
+                copy_client_secrets=not args.no_copy_client_secrets,
+                config_path=config_path,
+                save_config=not args.no_save_config,
+                allow_duplicate_channel=args.allow_duplicate_channel,
+            )
+            if args.scan_after_auth and res.get("saved"):
+                cmd_scan(cfg, conn, only=auth_target)
+                print_status(conn)
+            elif not res.get("saved"):
+                sys.exit(1)
+            return
+
+        if args.enable_channel:
+            cmd_set_channel_enabled(config_path, cfg, args.enable_channel, enabled=True)
+            return
+
+        if args.disable_channel:
+            cmd_set_channel_enabled(config_path, cfg, args.disable_channel, enabled=False)
+            return
+
+        if args.remove_channel:
+            cmd_remove_channel(config_path, cfg, conn, args.remove_channel, purge_db=args.purge_db)
             return
 
         if args.channels:
@@ -377,9 +753,12 @@ def main() -> None:
 
         if args.sync:
             if args.dry_run:
-                names = discover_channel_names(cfg, conn)
+                names = discover_channel_names(cfg, conn, include_disabled=False)
                 creds_map = {ch: object() for ch in names}
-                proj_map = {ch: _extract_project_id(get_channel_auth_config(cfg, ch)["client_secrets_file"]) for ch in names}
+                proj_map = {
+                    ch: _extract_project_id(str(get_channel_auth_config(cfg, ch)["client_secrets_file"]))
+                    for ch in names
+                }
             else:
                 creds_map, proj_map = load_available_credentials(cfg, conn, interactive=False)
 
@@ -406,7 +785,7 @@ def main() -> None:
 
         if args.ingest:
             if args.dry_run:
-                names = discover_channel_names(cfg, conn)
+                names = discover_channel_names(cfg, conn, include_disabled=False)
                 creds_map = {ch: object() for ch in names}
                 proj_map = {}
             else:
