@@ -53,3 +53,6 @@ htmlcov/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Route 2 (Android DSLR) secret config
+pipelines/android_dslr/router/dslr_config.json

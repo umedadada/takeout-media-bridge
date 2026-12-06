@@ -1,10 +1,25 @@
 # takeout-media-bridge
 
-Automate the migration of Google Photos (via Google Takeout export archive) to Cloudflare R2, Amazon Photos, and YouTube.
+Media routing & backup pipelines bridging **Google Photos** and **Android DSLR SD cards** to Cloudflare R2, Amazon Photos, and YouTube.
+
+## 🧭 Two Independent Pipeline Routes
+
+本リポジトリは入力元ごとに **2つの独立したルート** に明確に分離されています（設定・R2 バケット・プレフィックス・SQLite 台帳・同期フォルダは一切混線しません）：
+
+| レイヤー | Route 1: Google Photos (`google_takeout`) | Route 2: Android DSLR (`android_dslr`) |
+| :--- | :--- | :--- |
+| **概要・ガイド** | [`pipelines/google_takeout/README.md`](pipelines/google_takeout/README.md) | [`pipelines/android_dslr/README.md`](pipelines/android_dslr/README.md) |
+| **入力元** | Google Takeout ZIP / 2GB超単体動画 | 一眼レフ SDカード → Android アプリ (`pipelines/android_dslr/android_app/`) |
+| **設定ファイル** | `config.json` | `pipelines/android_dslr/router/dslr_config.json` |
+| **R2 バケット / 運用** | `takeout-archive`（永続マスター原本） | `dslr-staging`（一時ステージング・検証後自動削除） |
+| **R2 プレフィックス** | `takeout/...` / `画像/...` / `動画/...` | `android-dslr/inbox/{YYYY-MM-DD}/{image\|video}/...` |
+| **SQLite 台帳** | `data/migration_state.db`, `data/sync_history.db` | `data/android_dslr_router.db` |
+| **Amazon Photos 監視先** | `~/Pictures/Amazon Photos/` | `~/Pictures/Amazon Photos/Android_DSLR_Inbox/` |
+| **共通基盤** | [`shared/r2_integrity.py`](shared/r2_integrity.py) | [`shared/r2_integrity.py`](shared/r2_integrity.py) |
 
 ---
 
-## 🌟 Features
+## 🌟 Route 1 (Google Takeout) Features
 
 - 📸 **Google Photos-style Web Viewer**: Browse your R2 photo and video archive with a modern, high-performance Google Photos-inspired Web UI (Timeline grid, EXIF inspector, albums, interactive shooting location map, favorites, and timeline quick navigation).
 - 📥 **Takeout Download**: Download large Google Takeout archives directly via URL with automatic retry on transient errors (e.g. 503).

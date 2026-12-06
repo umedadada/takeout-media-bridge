@@ -1,0 +1,23 @@
+{
+  "route": "android_dslr",
+  "r2_staging": {
+    "endpoint_url": "https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com",
+    "access_key_id": "<DSLR_STAGING_SCOPED_ACCESS_KEY_ID>",
+    "secret_access_key": "<DSLR_STAGING_SCOPED_SECRET_ACCESS_KEY>",
+    "bucket": "dslr-staging",
+    "prefix": "android-dslr/inbox/"
+  },
+  "amazon_photos": {
+    "sync_dir": "~/Pictures/Amazon Photos/Android_DSLR_Inbox"
+  },
+  "youtube": {
+    "client_secrets_file": "client_secret.json",
+    "credentials_file": "youtube_credentials.json",
+    "privacy_status": "private",
+    "extra_playlist": "DSLR",
+    "mirror_db_path": "data/yt_mirror.db"
+  },
+  "ledger": {
+    "db_path": "data/android_dslr_router.db"
+  }
+}
